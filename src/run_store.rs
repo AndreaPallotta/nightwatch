@@ -1,0 +1,358 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+
+use crate::git::GitRepo;
+use crate::model::{
+    short_sha256_hex, AssumptionEntry, DisputeEntry, NightwatchError, QuestionEntry, Result,
+    RunMeta,
+};
+
+/// Materialized contents of a run's append-only JSONL ledger.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLedger {
+    pub assumptions: Vec<AssumptionEntry>,
+    pub questions: Vec<QuestionEntry>,
+    pub disputes: Vec<DisputeEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LedgerRecord {
+    Assumption(AssumptionEntry),
+    Question(QuestionEntry),
+    Dispute(DisputeEntry),
+}
+
+struct LockGuard(File);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// `flock`-synchronized external run store keyed per repository, worktree, and branch.
+#[derive(Debug, Clone)]
+pub struct RunStore {
+    repo_root: PathBuf,
+    worktree_id: String,
+    branch: String,
+    run_id: String,
+    run_dir: PathBuf,
+    lock_path: PathBuf,
+    meta_path: PathBuf,
+    ledger_path: PathBuf,
+}
+
+impl RunStore {
+    /// Opens (or initializes directory layout for) the external run store corresponding to `repo`.
+    ///
+    /// Uses `$NIGHTWATCH_DATA_DIR` when set and non-empty, defaulting to `$HOME/.local/share/nightwatch`.
+    pub fn open(repo: &GitRepo) -> Result<Self> {
+        let data_root = Self::resolve_data_root()?;
+        Self::open_at(repo, &data_root)
+    }
+
+    /// Opens the external run store rooted at an explicit `data_root` directory.
+    pub fn open_at(repo: &GitRepo, data_root: &Path) -> Result<Self> {
+        let repo_hash = short_sha256_hex(&[repo.common_git_dir().to_string_lossy().as_bytes()], 16);
+
+        let branch = repo.branch_name();
+        let run_hash = short_sha256_hex(
+            &[
+                repo.repo_root().to_string_lossy().as_bytes(),
+                b"\0",
+                repo.worktree_id().as_bytes(),
+                b"\0",
+                branch.as_bytes(),
+            ],
+            12,
+        );
+        let run_id = format!("{}-{run_hash}", sanitize_branch_label(branch));
+
+        let run_dir = data_root
+            .join("repos")
+            .join(repo_hash)
+            .join("runs")
+            .join(&run_id);
+        fs::create_dir_all(&run_dir)?;
+
+        let lock_path = run_dir.join(".lock");
+        let meta_path = run_dir.join("meta.json");
+        let ledger_path = run_dir.join("ledger.jsonl");
+
+        Ok(Self {
+            repo_root: repo.repo_root().to_path_buf(),
+            worktree_id: repo.worktree_id().to_string(),
+            branch: branch.to_string(),
+            run_id,
+            run_dir,
+            lock_path,
+            meta_path,
+            ledger_path,
+        })
+    }
+
+    /// Resolves the external data directory root from `NIGHTWATCH_DATA_DIR` or `$HOME/.local/share/nightwatch`.
+    pub fn resolve_data_root() -> Result<PathBuf> {
+        if let Some(val) = std::env::var_os("NIGHTWATCH_DATA_DIR").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(val));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("nightwatch"));
+        }
+        Err(NightwatchError::Config(
+            "Neither NIGHTWATCH_DATA_DIR nor HOME is set".into(),
+        ))
+    }
+
+    /// Directory under `$NIGHTWATCH_DATA_DIR` holding this worktree+branch run's state.
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    /// Starts a new run or resumes the existing unclosed run, keeping `base_sha` pinned on resume.
+    ///
+    /// If the previous run on this worktree+branch was closed (`closed_at.is_some()`), archives the
+    /// closed state before creating a fresh active run.
+    pub fn start_or_resume(
+        &self,
+        base_override: Option<&str>,
+        issue: Option<&str>,
+    ) -> Result<RunMeta> {
+        self.with_lock(|| self.start_or_resume_locked(base_override, issue))
+    }
+
+    /// Returns the stored [`RunMeta`] (active or closed), if any exists yet.
+    pub fn active_meta(&self) -> Result<Option<RunMeta>> {
+        self.with_lock(|| self.read_meta_locked())
+    }
+
+    /// Marks the active run as closed by setting `closed_at`.
+    pub fn close_active(&self) -> Result<()> {
+        self.with_lock(|| {
+            let mut meta = self
+                .read_meta_locked()?
+                .ok_or_else(|| NightwatchError::RunStore("no active run found".into()))?;
+            if meta.closed_at.is_some() {
+                return Err(NightwatchError::RunStore("run is already closed".into()));
+            }
+            meta.closed_at = Some(Utc::now().to_rfc3339());
+            self.write_meta_atomic_locked(&meta)
+        })
+    }
+
+    /// Appends an [`AssumptionEntry`] to the run ledger under exclusive `flock`.
+    pub fn append_assumption(&self, entry: &AssumptionEntry) -> Result<()> {
+        self.append_record(&LedgerRecord::Assumption(entry.clone()))
+    }
+
+    /// Appends a [`QuestionEntry`] to the run ledger under exclusive `flock`.
+    pub fn append_question(&self, entry: &QuestionEntry) -> Result<()> {
+        self.append_record(&LedgerRecord::Question(entry.clone()))
+    }
+
+    /// Appends a [`DisputeEntry`] to the run ledger under exclusive `flock`.
+    pub fn append_dispute(&self, entry: &DisputeEntry) -> Result<()> {
+        self.append_record(&LedgerRecord::Dispute(entry.clone()))
+    }
+
+    /// Reads and materializes all entries from the run's JSONL ledger under `flock`.
+    pub fn load_ledger(&self) -> Result<RunLedger> {
+        self.with_lock(|| {
+            if !self.ledger_path.exists() {
+                return Ok(RunLedger::default());
+            }
+            let file = File::open(&self.ledger_path)?;
+            let reader = BufReader::new(file);
+            let mut ledger = RunLedger::default();
+
+            for (idx, line_res) in reader.lines().enumerate() {
+                let line = line_res?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let record: LedgerRecord = serde_json::from_str(trimmed).map_err(|err| {
+                    NightwatchError::RunStore(format!(
+                        "corrupt ledger record at line {}: {err}",
+                        idx + 1
+                    ))
+                })?;
+                match record {
+                    LedgerRecord::Assumption(a) => ledger.assumptions.push(a),
+                    LedgerRecord::Question(q) => ledger.questions.push(q),
+                    LedgerRecord::Dispute(d) => ledger.disputes.push(d),
+                }
+            }
+            Ok(ledger)
+        })
+    }
+
+    fn append_record(&self, record: &LedgerRecord) -> Result<()> {
+        let mut line = serde_json::to_string(record)?;
+        line.push('\n');
+
+        self.with_lock(|| {
+            match self.read_meta_locked()? {
+                Some(meta) if meta.closed_at.is_some() => {
+                    return Err(NightwatchError::RunStore(
+                        "cannot append to a closed run; start a new run first".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    self.create_fresh_run_locked(None, None)?;
+                }
+            }
+
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.ledger_path)?;
+            file.write_all(line.as_bytes())?;
+            file.flush()?;
+            file.sync_data()?;
+            Ok(())
+        })
+    }
+
+    fn start_or_resume_locked(
+        &self,
+        base_override: Option<&str>,
+        issue: Option<&str>,
+    ) -> Result<RunMeta> {
+        if let Some(mut existing) = self.read_meta_locked()? {
+            if existing.closed_at.is_none() {
+                if existing.issue.is_none() {
+                    if let Some(issue_ref) = issue {
+                        existing.issue = Some(issue_ref.to_string());
+                        self.write_meta_atomic_locked(&existing)?;
+                    }
+                }
+                return Ok(existing);
+            }
+            self.archive_closed_run_locked(&existing)?;
+        }
+        self.create_fresh_run_locked(base_override, issue)
+    }
+
+    fn create_fresh_run_locked(
+        &self,
+        base_override: Option<&str>,
+        issue: Option<&str>,
+    ) -> Result<RunMeta> {
+        let base_sha = match base_override {
+            Some(sha) => sha.to_string(),
+            None => {
+                let repo = GitRepo::open(&self.repo_root)?;
+                repo.head_or_empty_tree_sha()?
+            }
+        };
+        let meta = RunMeta {
+            run_id: self.run_id.clone(),
+            repo_root: self.repo_root.to_string_lossy().into_owned(),
+            worktree_id: self.worktree_id.clone(),
+            branch: self.branch.clone(),
+            base_sha,
+            issue: issue.map(str::to_owned),
+            started_at: Utc::now().to_rfc3339(),
+            closed_at: None,
+        };
+        self.write_meta_atomic_locked(&meta)?;
+        Ok(meta)
+    }
+
+    fn archive_closed_run_locked(&self, closed_meta: &RunMeta) -> Result<()> {
+        let base_stamp = closed_meta
+            .closed_at
+            .as_deref()
+            .unwrap_or(&closed_meta.started_at)
+            .replace([':', '+'], "-");
+        let archive_root = self.run_dir.join("archive");
+        let mut archive_dir = archive_root.join(&base_stamp);
+        let mut counter = 1usize;
+        while archive_dir.exists() {
+            archive_dir = archive_root.join(format!("{base_stamp}-{counter}"));
+            counter += 1;
+        }
+        fs::create_dir_all(&archive_dir)?;
+
+        if self.meta_path.exists() {
+            fs::rename(&self.meta_path, archive_dir.join("meta.json"))?;
+        }
+        if self.ledger_path.exists() {
+            fs::rename(&self.ledger_path, archive_dir.join("ledger.jsonl"))?;
+        }
+        Ok(())
+    }
+
+    fn read_meta_locked(&self) -> Result<Option<RunMeta>> {
+        if !self.meta_path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&self.meta_path)?;
+        let meta: RunMeta = serde_json::from_str(&raw)?;
+        Ok(Some(meta))
+    }
+
+    fn write_meta_atomic_locked(&self, meta: &RunMeta) -> Result<()> {
+        let serialized = serde_json::to_string_pretty(meta)?;
+        let tmp_path = self.run_dir.join("meta.json.tmp");
+        {
+            let mut tmp = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            tmp.write_all(serialized.as_bytes())?;
+            tmp.write_all(b"\n")?;
+            tmp.flush()?;
+            tmp.sync_all()?;
+        }
+        fs::rename(&tmp_path, &self.meta_path)?;
+        Ok(())
+    }
+
+    fn with_lock<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.lock_path)?;
+        file.lock_exclusive()?;
+        let _guard = LockGuard(file);
+        f()
+    }
+}
+
+fn sanitize_branch_label(branch: &str) -> String {
+    let sanitized: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        "run".to_string()
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}
