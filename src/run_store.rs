@@ -114,6 +114,11 @@ impl RunStore {
         ))
     }
 
+    /// Deterministic run identifier for this worktree and branch.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
     /// Directory under `$NIGHTWATCH_DATA_DIR` holding this worktree+branch run's state.
     pub fn run_dir(&self) -> &Path {
         &self.run_dir

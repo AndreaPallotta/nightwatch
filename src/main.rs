@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use nightwatch::analyzer::{is_finding_suppressed, run_scan, run_scan_since, ScanReport};
+use nightwatch::briefing::{build_briefing, render_markdown};
 use nightwatch::commit_guard::{check_commit_message, install_git_hooks};
 use nightwatch::config::{InvariantsConfig, INVARIANTS_REL_PATH};
 use nightwatch::git::GitRepo;
@@ -61,6 +62,15 @@ enum Commands {
     },
     /// Show the current run and ledger status.
     Status,
+    /// Generate a ranked Post-Run Briefing in Markdown (with optional Obsidian export).
+    Briefing {
+        /// Optional path to write the rendered Markdown briefing (creates parent directories).
+        #[arg(long)]
+        export: Option<PathBuf>,
+        /// Prepend Obsidian YAML frontmatter and [[Home]] / [[<repo>]] wikilinks.
+        #[arg(long)]
+        obsidian: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -194,6 +204,21 @@ fn run_cli() -> Result<ExitCode> {
                     );
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Briefing { export, obsidian } => {
+            let store = RunStore::open(&repo)?;
+            let briefing = build_briefing(&repo, &store)?;
+            let markdown = render_markdown(&briefing, obsidian);
+            fs::create_dir_all(store.run_dir())?;
+            fs::write(store.run_dir().join("briefing.md"), &markdown)?;
+            if let Some(export_path) = export {
+                if let Some(parent) = export_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&export_path, &markdown)?;
+            }
+            print!("{markdown}");
             Ok(ExitCode::SUCCESS)
         }
     }

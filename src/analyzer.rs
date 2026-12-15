@@ -1,6 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,10 +11,10 @@ use crate::adapter::{
 };
 use crate::baseline::run_baseline_guards;
 use crate::commit_guard::check_commit_size;
-use crate::config::InvariantsConfig;
+use crate::config::{InvariantsConfig, INVARIANTS_REL_PATH};
 use crate::git::{DiffFile, DiffStatus, GitRepo};
-use crate::model::{DisputeEntry, Finding, NightwatchError, Result};
-use crate::run_store::RunStore;
+use crate::model::{DisputeEntry, Finding, FindingCategory, NightwatchError, Result, Severity};
+use crate::run_store::{RunLedger, RunStore};
 
 /// Aggregated deterministic verification report produced by [`run_scan`] and [`run_scan_since`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,12 +54,22 @@ pub fn run_scan_since(
         },
     };
 
-    let disputes = if active_run.is_some() {
-        store.load_ledger()?.disputes
+    let ledger = if active_run.is_some() {
+        store.load_ledger()?
     } else {
-        Vec::new()
+        RunLedger::default()
     };
 
+    run_scan_with_ledger(repo, base_sha, &ledger, staged_only)
+}
+
+pub(crate) fn run_scan_with_ledger(
+    repo: &GitRepo,
+    base_sha: String,
+    ledger: &RunLedger,
+    staged_only: bool,
+) -> Result<ScanReport> {
+    let disputes = &ledger.disputes;
     let config = InvariantsConfig::load_from_rev(repo, &base_sha)?;
     let diff_files = repo.diff_since(&base_sha, staged_only)?;
 
@@ -114,6 +126,12 @@ pub fn run_scan_since(
         detected_defaults.extend(signals.detected_defaults);
         fingerprints.extend(signals.fingerprints);
         exports.extend(signals.exports);
+    }
+
+    check_undisclosed_assumptions(&detected_defaults, ledger, &mut raw_findings);
+    check_duplicate_functions(&fingerprints, &mut raw_findings);
+    if config.rules.enable_orphan_exports {
+        check_orphan_exports(repo, staged_only, &exports, &mut raw_findings)?;
     }
 
     let mut findings = Vec::new();
@@ -220,14 +238,481 @@ fn load_new_source(repo: &GitRepo, rel_path: &str, staged_only: bool) -> Result<
         fs::read(&full_path)?
     };
 
+    Ok(decode_text_bytes(bytes))
+}
+
+fn decode_text_bytes(bytes: Vec<u8>) -> Option<String> {
     if bytes.iter().take(8000).any(|&b| b == 0) {
-        return Ok(None);
+        return None;
     }
 
     match String::from_utf8(bytes) {
-        Ok(text) if !text.contains('\0') => Ok(Some(text)),
-        Ok(_) | Err(_) => Ok(None),
+        Ok(text) if !text.contains('\0') => Some(text),
+        Ok(_) | Err(_) => None,
     }
+}
+
+fn check_undisclosed_assumptions(
+    detected_defaults: &[DetectedDefault],
+    ledger: &RunLedger,
+    raw_findings: &mut Vec<Finding>,
+) {
+    for default in detected_defaults {
+        let disclosed_in_assumptions = ledger
+            .assumptions
+            .iter()
+            .any(|a| ledger_refs_match_file(&a.files_and_lines, &default.file));
+        let disclosed_in_questions = ledger
+            .questions
+            .iter()
+            .any(|q| ledger_refs_match_file(&q.files_and_lines, &default.file));
+
+        if disclosed_in_assumptions || disclosed_in_questions {
+            continue;
+        }
+
+        raw_findings.push(Finding::new(
+            "undisclosed-assumption",
+            &default.file,
+            default.symbol.as_deref(),
+            Some(default.line),
+            Severity::Medium,
+            FindingCategory::UndisclosedAssumption,
+            format!(
+                "Undisclosed {} default: {} (log via nightwatch_log_assumption or nightwatch_flag_question)",
+                default.category, default.summary
+            ),
+        ));
+    }
+}
+
+fn ledger_refs_match_file(refs: &[String], target_file: &str) -> bool {
+    let target = normalize_rel_for_match(target_file);
+    if target.is_empty() {
+        return false;
+    }
+    refs.iter().any(|entry| {
+        let norm = normalize_rel_for_match(entry);
+        if norm == target {
+            return true;
+        }
+        norm.strip_prefix(&target).is_some_and(|rest| {
+            rest.starts_with(':')
+                || rest.starts_with('#')
+                || rest.starts_with(',')
+                || rest.starts_with(char::is_whitespace)
+        })
+    })
+}
+
+pub(crate) fn normalize_rel_for_match(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.starts_with('/') {
+        return replaced;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn check_duplicate_functions(
+    fingerprints: &[FunctionFingerprint],
+    raw_findings: &mut Vec<Finding>,
+) {
+    let mut by_hash: BTreeMap<&str, Vec<&FunctionFingerprint>> = BTreeMap::new();
+    for fp in fingerprints {
+        if fp.statement_count >= 8 {
+            by_hash.entry(fp.ast_hash.as_str()).or_default().push(fp);
+        }
+    }
+
+    for (_, mut members) in by_hash {
+        members.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
+
+        let mut seen_pairs: HashSet<(&str, &str)> = HashSet::new();
+        let mut unique: Vec<&FunctionFingerprint> = Vec::with_capacity(members.len());
+        for fp in members {
+            if seen_pairs.insert((fp.file.as_str(), fp.symbol.as_str())) {
+                unique.push(fp);
+            }
+        }
+
+        if unique.len() < 2 {
+            continue;
+        }
+
+        let canonical = unique[0];
+        for dup in &unique[1..] {
+            raw_findings.push(Finding::new(
+                "duplicate-function",
+                &dup.file,
+                Some(&dup.symbol),
+                Some(dup.line),
+                Severity::Low,
+                FindingCategory::StructuralSlop,
+                format!(
+                    "Near-duplicate function ({} statements) matches `{}` in {}:{}",
+                    dup.statement_count, canonical.symbol, canonical.file, canonical.line
+                ),
+            ));
+        }
+    }
+}
+
+fn check_orphan_exports(
+    repo: &GitRepo,
+    staged_only: bool,
+    exports: &[ExportSymbol],
+    raw_findings: &mut Vec<Finding>,
+) -> Result<()> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut unique_exports: Vec<(&ExportSymbol, String, String)> = Vec::new();
+    for exp in exports {
+        let norm_file = normalize_rel_for_match(&exp.file);
+        let needle = symbol_search_ident(&exp.symbol).to_string();
+        if needle.is_empty() {
+            continue;
+        }
+        if seen.insert((norm_file.clone(), exp.symbol.clone())) {
+            unique_exports.push((exp, norm_file, needle));
+        }
+    }
+
+    if unique_exports.is_empty() {
+        return Ok(());
+    }
+
+    let queries: Vec<RepoTokenQuery<'_>> = unique_exports
+        .iter()
+        .map(|(_, norm_file, needle)| RepoTokenQuery {
+            needle: needle.as_str(),
+            kind: TokenMatchKind::Identifier,
+            exclude_file: Some(norm_file.as_str()),
+        })
+        .collect();
+
+    let counts = count_repo_token_matches(repo, staged_only, &queries)?;
+    for ((exp, _, _), count) in unique_exports.into_iter().zip(counts) {
+        if count == 0 {
+            raw_findings.push(Finding::new(
+                "orphan-export",
+                &exp.file,
+                Some(&exp.symbol),
+                Some(exp.line),
+                Severity::Low,
+                FindingCategory::StructuralSlop,
+                format!(
+                    "Exported symbol `{}` has no external references in tracked repository files",
+                    exp.symbol
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenMatchKind {
+    Identifier,
+    FileBasename,
+}
+
+pub(crate) struct RepoTokenQuery<'a> {
+    pub needle: &'a str,
+    pub kind: TokenMatchKind,
+    pub exclude_file: Option<&'a str>,
+}
+
+pub(crate) fn symbol_search_ident(symbol: &str) -> &str {
+    let trimmed = symbol.trim();
+    if !trimmed.chars().any(char::is_whitespace) {
+        if let Some((_, leaf)) = trimmed.rsplit_once("::") {
+            if !leaf.is_empty() {
+                return leaf;
+            }
+        }
+        if let Some((_, leaf)) = trimmed.rsplit_once('.') {
+            if !leaf.is_empty() {
+                return leaf;
+            }
+        }
+    }
+    trimmed
+}
+
+pub(crate) fn count_repo_token_matches(
+    repo: &GitRepo,
+    staged_only: bool,
+    queries: &[RepoTokenQuery<'_>],
+) -> Result<Vec<usize>> {
+    let mut counts = vec![0usize; queries.len()];
+    if queries.is_empty() || queries.iter().all(|q| q.needle.is_empty()) {
+        return Ok(counts);
+    }
+
+    if staged_only {
+        count_staged_token_matches(repo, queries, &mut counts)?;
+    } else {
+        count_worktree_token_matches(repo, queries, &mut counts)?;
+    }
+    Ok(counts)
+}
+
+fn count_worktree_token_matches(
+    repo: &GitRepo,
+    queries: &[RepoTokenQuery<'_>],
+    counts: &mut [usize],
+) -> Result<()> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+
+    for args in [
+        ["-c", "core.quotePath=false", "ls-files", "-z"].as_slice(),
+        [
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ]
+        .as_slice(),
+    ] {
+        let out = repo.run_git(args)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(NightwatchError::Git(format!(
+                "git {} failed: {}",
+                args.join(" "),
+                stderr.trim()
+            )));
+        }
+        for raw in out.stdout.split(|&b| b == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            let rel = normalize_rel_for_match(&String::from_utf8_lossy(raw));
+            if rel.is_empty() || rel == INVARIANTS_REL_PATH || !seen.insert(rel.clone()) {
+                continue;
+            }
+            paths.push(rel);
+        }
+    }
+
+    for rel_path in paths {
+        if !queries
+            .iter()
+            .any(|q| !q.needle.is_empty() && q.exclude_file != Some(rel_path.as_str()))
+        {
+            continue;
+        }
+        let full_path = repo.repo_root().join(&rel_path);
+        let meta = match fs::symlink_metadata(&full_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let bytes = fs::read(&full_path)?;
+        let Some(text) = decode_text_bytes(bytes) else {
+            continue;
+        };
+        accumulate_token_matches(&rel_path, &text, queries, counts);
+    }
+
+    Ok(())
+}
+
+fn count_staged_token_matches(
+    repo: &GitRepo,
+    queries: &[RepoTokenQuery<'_>],
+    counts: &mut [usize],
+) -> Result<()> {
+    let out = repo.run_git(&["-c", "core.quotePath=false", "ls-files", "--stage", "-z"])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(NightwatchError::Git(format!(
+            "git ls-files --stage failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for record in out.stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&record[..tab_pos]);
+        let mut parts = meta.split(' ');
+        let Some(mode) = parts.next() else { continue };
+        let Some(oid) = parts.next() else { continue };
+        if !matches!(mode, "100644" | "100755") {
+            continue;
+        }
+        let rel = normalize_rel_for_match(&String::from_utf8_lossy(&record[tab_pos + 1..]));
+        if rel.is_empty() || rel == INVARIANTS_REL_PATH || !seen_paths.insert(rel.clone()) {
+            continue;
+        }
+        if queries
+            .iter()
+            .any(|q| !q.needle.is_empty() && q.exclude_file != Some(rel.as_str()))
+        {
+            entries.push((rel, oid.to_string()));
+        }
+    }
+
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo.repo_root())
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| NightwatchError::Git(format!("failed to invoke git cat-file: {err}")))?;
+
+    let child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| NightwatchError::Git("failed to capture git cat-file stdin".into()))?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| NightwatchError::Git("failed to capture git cat-file stdout".into()))?;
+
+    let read_result: Result<()> = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| -> std::io::Result<()> {
+            let mut stdin = child_stdin;
+            for (_, oid) in &entries {
+                writeln!(stdin, "{oid}")?;
+            }
+            stdin.flush()?;
+            Ok(())
+        });
+
+        let mut reader = BufReader::new(child_stdout);
+        let mut header = String::new();
+        for (rel_path, _) in &entries {
+            header.clear();
+            let n = reader.read_line(&mut header)?;
+            if n == 0 {
+                return Err(NightwatchError::Git(
+                    "unexpected EOF from git cat-file --batch".into(),
+                ));
+            }
+            let trimmed = header.trim_end_matches(['\r', '\n']);
+            let mut parts = trimmed.split(' ');
+            let _oid = parts.next();
+            let obj_type = parts.next();
+            let size_opt = parts.next().and_then(|s| s.parse::<usize>().ok());
+            let (Some("blob"), Some(size)) = (obj_type, size_opt) else {
+                if let Some(skip_len) = size_opt {
+                    let mut discard = vec![0u8; skip_len + 1];
+                    reader.read_exact(&mut discard)?;
+                }
+                continue;
+            };
+
+            let mut buf = vec![0u8; size];
+            reader.read_exact(&mut buf)?;
+            let mut lf = [0u8; 1];
+            reader.read_exact(&mut lf)?;
+
+            if let Some(text) = decode_text_bytes(buf) {
+                accumulate_token_matches(rel_path, &text, queries, counts);
+            }
+        }
+
+        writer
+            .join()
+            .map_err(|_| NightwatchError::Git("git cat-file writer thread panicked".into()))??;
+        Ok(())
+    });
+
+    let status = child
+        .wait()
+        .map_err(|err| NightwatchError::Git(format!("failed waiting on git cat-file: {err}")))?;
+    read_result?;
+    if !status.success() {
+        return Err(NightwatchError::Git(format!(
+            "git cat-file --batch exited with status {status}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn accumulate_token_matches(
+    rel_path: &str,
+    text: &str,
+    queries: &[RepoTokenQuery<'_>],
+    counts: &mut [usize],
+) {
+    for (idx, query) in queries.iter().enumerate() {
+        if query.needle.is_empty() || query.exclude_file == Some(rel_path) {
+            continue;
+        }
+        if contains_whole_token(text, query.needle, query.kind) {
+            counts[idx] += 1;
+        }
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_boundary_byte(b: u8, kind: TokenMatchKind) -> bool {
+    match kind {
+        TokenMatchKind::Identifier => !is_ident_byte(b),
+        TokenMatchKind::FileBasename => !is_ident_byte(b) && b != b'-',
+    }
+}
+
+pub(crate) fn contains_whole_token(haystack: &str, needle: &str, kind: TokenMatchKind) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let match_start = start + offset;
+        let match_end = match_start + needle.len();
+        let left_ok = match_start == 0 || is_boundary_byte(bytes[match_start - 1], kind);
+        let right_ok = match_end >= bytes.len() || is_boundary_byte(bytes[match_end], kind);
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[match_start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        start = match_start + step;
+    }
+    false
 }
 
 fn validate_rel_path(rel_path: &str) -> Result<String> {
