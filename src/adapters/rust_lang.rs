@@ -383,6 +383,7 @@ struct FunctionInfo<'a> {
     start_byte: usize,
     end_byte: usize,
     params: Vec<String>,
+    collection_params: Vec<String>,
     body: Option<Node<'a>>,
 }
 
@@ -445,24 +446,70 @@ fn collect_pattern_identifiers(node: Node<'_>, source: &str, out: &mut Vec<Strin
     out.extend(bindings.into_iter().map(|(name, _)| name));
 }
 
-fn extract_param_names(fn_node: Node<'_>, source: &str) -> Vec<String> {
+fn is_collection_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "HashMap"
+            | "BTreeMap"
+            | "HashSet"
+            | "BTreeSet"
+            | "HeaderMap"
+            | "IndexMap"
+            | "IndexSet"
+            | "DashMap"
+            | "DashSet"
+            | "Vec"
+            | "VecDeque"
+            | "Extensions"
+            | "Map"
+    )
+}
+
+fn type_node_is_collection(mut ty: Node<'_>, source: &str) -> bool {
+    loop {
+        match ty.kind() {
+            "reference_type" | "generic_type" => match ty.child_by_field_name("type") {
+                Some(inner) => ty = inner,
+                None => return false,
+            },
+            "scoped_type_identifier" => match ty.child_by_field_name("name") {
+                Some(inner) => ty = inner,
+                None => return false,
+            },
+            "type_identifier" => {
+                return is_collection_type_name(node_text(ty, source));
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn extract_param_info(fn_node: Node<'_>, source: &str) -> (Vec<String>, Vec<String>) {
     let mut params = Vec::new();
+    let mut collection_params = Vec::new();
     let Some(params_node) = fn_node.child_by_field_name("parameters") else {
-        return params;
+        return (params, collection_params);
     };
     let mut cursor = params_node.walk();
     for child in params_node.named_children(&mut cursor) {
         match child.kind() {
             "self_parameter" => {}
             "parameter" => {
+                let is_coll = child
+                    .child_by_field_name("type")
+                    .is_some_and(|ty| type_node_is_collection(ty, source));
                 if let Some(pat) = child.child_by_field_name("pattern") {
+                    let before = params.len();
                     collect_pattern_identifiers(pat, source, &mut params);
+                    if is_coll {
+                        collection_params.extend(params[before..].iter().cloned());
+                    }
                 }
             }
             _ => collect_pattern_identifiers(child, source, &mut params),
         }
     }
-    params
+    (params, collection_params)
 }
 
 fn collect_functions<'a>(root: Node<'a>, source: &'a str) -> Vec<FunctionInfo<'a>> {
@@ -506,7 +553,7 @@ fn collect_functions<'a>(root: Node<'a>, source: &'a str) -> Vec<FunctionInfo<'a
                     });
                     let in_cfg_test =
                         root_cfg_test || attrs.has_cfg_test || cfg_test_stack.iter().any(|&v| v);
-                    let params = extract_param_names(n, source);
+                    let (params, collection_params) = extract_param_info(n, source);
                     let body = n.child_by_field_name("body");
                     functions.push(FunctionInfo {
                         node: n,
@@ -526,13 +573,14 @@ fn collect_functions<'a>(root: Node<'a>, source: &'a str) -> Vec<FunctionInfo<'a
                         start_byte: n.start_byte(),
                         end_byte: n.end_byte(),
                         params,
+                        collection_params,
                         body,
                     });
                     fn_depth += 1;
                 }
                 "closure_expression" => {
                     let in_cfg_test = root_cfg_test || cfg_test_stack.iter().any(|&v| v);
-                    let params = extract_param_names(n, source);
+                    let (params, collection_params) = extract_param_info(n, source);
                     let body = n.child_by_field_name("body");
                     functions.push(FunctionInfo {
                         node: n,
@@ -552,6 +600,7 @@ fn collect_functions<'a>(root: Node<'a>, source: &'a str) -> Vec<FunctionInfo<'a
                         start_byte: n.start_byte(),
                         end_byte: n.end_byte(),
                         params,
+                        collection_params,
                         body,
                     });
                     fn_depth += 1;
@@ -672,9 +721,17 @@ fn summarize_local_helpers(functions: &[FunctionInfo<'_>], source: &str) -> Loca
     summary
 }
 
-fn update_builder_vars(target_vars: &[String], rhs: Node<'_>, source: &str, state: &mut FlowState) {
+fn update_builder_vars(
+    target_vars: &[String],
+    rhs: Node<'_>,
+    explicit_collection_type: bool,
+    source: &str,
+    state: &mut FlowState,
+) {
     let is_crypto = is_crypto_builder_expr(rhs, source, &state.crypto_builders);
     let is_query = is_query_builder_expr(rhs, source, &state.query_builders);
+    let is_coll =
+        explicit_collection_type || is_collection_expr(rhs, source, &state.collection_vars);
     for var in target_vars {
         if is_crypto {
             state.crypto_builders.insert(var.clone());
@@ -685,6 +742,11 @@ fn update_builder_vars(target_vars: &[String], rhs: Node<'_>, source: &str, stat
             state.query_builders.insert(var.clone());
         } else {
             state.query_builders.remove(var);
+        }
+        if is_coll {
+            state.collection_vars.insert(var.clone());
+        } else {
+            state.collection_vars.remove(var);
         }
     }
 }
@@ -704,9 +766,12 @@ fn function_body_is_sanitizer(body: Node<'_>, source: &str, summary: &LocalHelpe
                     n.child_by_field_name("pattern"),
                     n.child_by_field_name("value"),
                 ) {
+                    let explicit_coll = n
+                        .child_by_field_name("type")
+                        .is_some_and(|ty| type_node_is_collection(ty, source));
                     let mut target_vars = Vec::new();
                     collect_pattern_identifiers(pat, source, &mut target_vars);
-                    update_builder_vars(&target_vars, val, source, &mut local_state);
+                    update_builder_vars(&target_vars, val, explicit_coll, source, &mut local_state);
                 }
             }
             "assignment_expression" => {
@@ -716,7 +781,7 @@ fn function_body_is_sanitizer(body: Node<'_>, source: &str, summary: &LocalHelpe
                 ) {
                     let mut target_vars = Vec::new();
                     collect_pattern_identifiers(left, source, &mut target_vars);
-                    update_builder_vars(&target_vars, right, source, &mut local_state);
+                    update_builder_vars(&target_vars, right, false, source, &mut local_state);
                 }
             }
             "call_expression" => {
@@ -733,6 +798,7 @@ fn function_body_is_sanitizer(body: Node<'_>, source: &str, summary: &LocalHelpe
                     source,
                     &local_state.crypto_builders,
                     &local_state.query_builders,
+                    &local_state.collection_vars,
                 )
                 .is_some()
                 {
@@ -766,9 +832,7 @@ fn body_forwards_var_to_sink(
     let mut hit = false;
     let mut state = FlowState {
         tainted: initial_tainted.clone(),
-        sanitized: HashSet::new(),
-        crypto_builders: HashSet::new(),
-        query_builders: HashSet::new(),
+        ..FlowState::default()
     };
     let mut nested = Vec::new();
     walk_statements_for_sinks(
@@ -1009,6 +1073,45 @@ fn has_crypto_builder_type_segment(seg: &str) -> bool {
     )
 }
 
+fn resolve_local_callee_name(call: Node<'_>, source: &str) -> Option<String> {
+    let mut func_node = call.child_by_field_name("function")?;
+    if func_node.kind() == "generic_function" {
+        func_node = func_node.child_by_field_name("function")?;
+    }
+    match func_node.kind() {
+        "identifier" => {
+            let text = node_text(func_node, source);
+            (!text.is_empty()).then(|| text.to_string())
+        }
+        "scoped_identifier" => {
+            let segs = expr_member_segments(func_node, source);
+            match segs.as_slice() {
+                [prefix, name] if matches!(prefix.as_str(), "self" | "super") => Some(name.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_benign_chain_wrapper(method: &str) -> bool {
+    matches!(
+        method,
+        "unwrap"
+            | "expect"
+            | "ok"
+            | "to_string"
+            | "to_owned"
+            | "into"
+            | "clone"
+            | "as_str"
+            | "as_bytes"
+            | "into_bytes"
+            | "to_vec"
+            | "as_slice"
+    )
+}
+
 fn is_sanitizer_call(
     call: Node<'_>,
     source: &str,
@@ -1019,45 +1122,77 @@ fn is_sanitizer_call(
     if is_crypto_builder_expr(call, source, crypto_builders) {
         return false;
     }
-    let segments = callee_segments(call, source);
-    if segments.is_empty() {
-        return false;
+
+    // Unwrap benign trailing result/conversion wrappers (`.unwrap()`, `.to_string()`, `.into_bytes()`)
+    // when applied to an inner call expression.
+    let mut cur_call = call;
+    while let Some(func_node) = cur_call.child_by_field_name("function") {
+        if func_node.kind() == "field_expression" {
+            let method = func_node
+                .child_by_field_name("field")
+                .map_or("", |f| node_text(f, source));
+            if is_benign_chain_wrapper(method) {
+                if let Some(recv) = func_node.child_by_field_name("value") {
+                    let inner = unwrap_transparent_expr(recv);
+                    if inner.kind() == "call_expression" {
+                        cur_call = inner;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
     }
-    if segments.len() == 1 {
-        if local_sanitizers.contains(&segments[0]) {
+
+    if let Some(local_name) = resolve_local_callee_name(cur_call, source) {
+        if local_sanitizers.contains(&local_name) {
             return true;
         }
-        // Do not trust a same-file free function solely by name if its body failed sanitizer check.
-        if all_local_names.contains(&segments[0]) {
+        // Do not trust a same-file free function (bare or `self::`/`super::`) solely by name.
+        if all_local_names.contains(&local_name) {
             return false;
         }
     }
-    if segments.iter().any(|seg| {
+
+    let Some(mut func_node) = cur_call.child_by_field_name("function") else {
+        return false;
+    };
+    if func_node.kind() == "generic_function" {
+        if let Some(inner) = func_node.child_by_field_name("function") {
+            func_node = inner;
+        }
+    }
+
+    if func_node.kind() == "field_expression" {
+        let method = func_node
+            .child_by_field_name("field")
+            .map_or("", |f| node_text(f, source));
+        if matches!(
+            method,
+            "finalize" | "finalize_reset" | "finalize_into" | "finish" | "sign"
+        ) {
+            if let Some(recv) = func_node.child_by_field_name("value") {
+                let recv_segments = expr_member_segments(recv, source);
+                if recv_segments.iter().any(|seg| {
+                    crypto_builders.contains(seg)
+                        || has_crypto_builder_type_segment(seg)
+                        || seg == "Context"
+                }) {
+                    return true;
+                }
+            }
+        }
+        return has_sanitizer_keyword(method);
+    }
+
+    let segments = callee_segments(cur_call, source);
+    segments.iter().any(|seg| {
         let lower = seg.to_ascii_lowercase();
         matches!(
             lower.as_str(),
             "argon2" | "bcrypt" | "scrypt" | "pbkdf2" | "sha2" | "blake3"
-        )
-    }) {
-        return true;
-    }
-    // Multi-step Rust hasher/HMAC/cipher finalizer (`h.finalize()`, `mac.finalize().into_bytes()`).
-    let has_finalizer = segments.iter().any(|seg| {
-        matches!(
-            seg.as_str(),
-            "finalize" | "finalize_reset" | "finalize_into" | "finish" | "sign"
-        )
-    });
-    if has_finalizer
-        && segments.iter().any(|seg| {
-            crypto_builders.contains(seg)
-                || has_crypto_builder_type_segment(seg)
-                || seg == "Context"
-        })
-    {
-        return true;
-    }
-    segments.iter().any(|seg| has_sanitizer_keyword(seg))
+        ) || has_sanitizer_keyword(seg)
+    })
 }
 
 fn is_crypto_builder_expr(expr: Node<'_>, source: &str, crypto_builders: &HashSet<String>) -> bool {
@@ -1124,17 +1259,108 @@ fn is_query_builder_expr(expr: Node<'_>, source: &str, query_builders: &HashSet<
     })
 }
 
+fn is_collection_expr(expr: Node<'_>, source: &str, collection_vars: &HashSet<String>) -> bool {
+    let cur = unwrap_transparent_expr(expr);
+    if cur.kind() == "macro_invocation" {
+        let segs = macro_path_segments(cur, source);
+        return segs.last().is_some_and(|s| s == "vec");
+    }
+    if cur.kind() != "call_expression" {
+        return false;
+    }
+    let segments = callee_segments(cur, source);
+    segments.iter().any(|seg| {
+        collection_vars.contains(seg)
+            || is_collection_type_name(seg)
+            || matches!(
+                seg.as_str(),
+                "headers" | "headers_mut" | "extensions" | "extensions_mut" | "query_pairs_mut"
+            )
+    })
+}
+
+fn is_non_persistence_collection_receiver(seg: &str, collection_vars: &HashSet<String>) -> bool {
+    if collection_vars.contains(seg) {
+        return true;
+    }
+    let lower = seg.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "hashmap"
+            | "btreemap"
+            | "hashset"
+            | "btreeset"
+            | "indexmap"
+            | "indexset"
+            | "dashmap"
+            | "dashset"
+            | "headermap"
+            | "header_map"
+            | "headers"
+            | "headers_mut"
+            | "extensions"
+            | "extensions_mut"
+            | "query_params"
+            | "params"
+            | "form"
+            | "claims"
+            | "cache"
+            | "map"
+            | "set"
+            | "vec"
+    ) {
+        return true;
+    }
+    let tokens = split_identifier_tokens(seg);
+    tokens.last().is_some_and(|tok| {
+        matches!(
+            tok.as_str(),
+            "map"
+                | "hashmap"
+                | "btreemap"
+                | "indexmap"
+                | "dashmap"
+                | "set"
+                | "hashset"
+                | "btreeset"
+                | "indexset"
+                | "vec"
+                | "headers"
+                | "params"
+                | "form"
+                | "claims"
+                | "cache"
+                | "extensions"
+        )
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SinkKind {
     Persistence,
     Logging,
 }
 
-fn is_crypto_receiver_chain(segments: &[String], crypto_builders: &HashSet<String>) -> bool {
+fn is_crypto_receiver_chain(
+    segments: &[String],
+    method: &str,
+    crypto_builders: &HashSet<String>,
+) -> bool {
+    let is_builder_method = matches!(
+        method,
+        "update"
+            | "chain_update"
+            | "input"
+            | "finalize"
+            | "finalize_reset"
+            | "finalize_into"
+            | "finish"
+            | "sign"
+    );
     segments.iter().any(|s| {
         crypto_builders.contains(s)
             || has_crypto_builder_type_segment(s)
-            || matches!(s.as_str(), "hasher" | "cipher" | "hmac" | "digest")
+            || (is_builder_method && matches!(s.as_str(), "hasher" | "cipher" | "hmac" | "digest"))
     })
 }
 
@@ -1143,12 +1369,13 @@ fn direct_sink_kind(
     source: &str,
     crypto_builders: &HashSet<String>,
     query_builders: &HashSet<String>,
+    collection_vars: &HashSet<String>,
 ) -> Option<(SinkKind, String)> {
     let func_node = call.child_by_field_name("function")?;
     let segments = callee_segments(call, source);
     let last = segments.last()?.as_str();
 
-    if is_crypto_receiver_chain(&segments, crypto_builders) {
+    if is_crypto_receiver_chain(&segments, last, crypto_builders) {
         return None;
     }
 
@@ -1182,9 +1409,11 @@ fn direct_sink_kind(
         return None;
     }
 
+    let recv_segments = &segments[..segments.len() - 1];
+
     // `.bind(secret)` or `.values(secret)` on a query/DB builder chain.
     if matches!(last, "bind" | "values")
-        && segments.iter().any(|s| {
+        && recv_segments.iter().any(|s| {
             query_builders.contains(s)
                 || matches!(
                     s.as_str(),
@@ -1202,6 +1431,15 @@ fn direct_sink_kind(
         })
     {
         return Some((SinkKind::Persistence, segments.join(".")));
+    }
+
+    // Skip stdlib/HTTP collection `.insert(...)` / `.update(...)` / `.create(...)` / `.save(...)`.
+    if matches!(last, "insert" | "update" | "create" | "save" | "upsert")
+        && recv_segments
+            .iter()
+            .any(|seg| is_non_persistence_collection_receiver(seg, collection_vars))
+    {
+        return None;
     }
 
     if matches!(
@@ -1316,11 +1554,27 @@ fn token_tree_is_sanitizer_call(
         return false;
     }
     let name = node_text(nodes[idx], source);
-    if summary.sanitizers.contains(name) {
-        return true;
+    let scope_prefix = (idx >= 2 && node_text(nodes[idx - 1], source) == "::")
+        .then(|| node_text(nodes[idx - 2], source));
+    let is_dot_method = idx >= 2 && node_text(nodes[idx - 1], source) == ".";
+
+    if scope_prefix.is_none() || matches!(scope_prefix, Some("self" | "super")) {
+        if summary.sanitizers.contains(name) {
+            return true;
+        }
+        if summary.all_local_names.contains(name) {
+            return false;
+        }
     }
-    if summary.all_local_names.contains(name) {
-        return false;
+    if !is_dot_method
+        && scope_prefix.is_some_and(|p| {
+            matches!(
+                p.to_ascii_lowercase().as_str(),
+                "argon2" | "bcrypt" | "scrypt" | "pbkdf2" | "sha2" | "blake3"
+            )
+        })
+    {
+        return true;
     }
     if has_sanitizer_keyword(name) {
         return true;
@@ -1487,6 +1741,7 @@ struct FlowState {
     sanitized: HashSet<String>,
     crypto_builders: HashSet<String>,
     query_builders: HashSet<String>,
+    collection_vars: HashSet<String>,
 }
 
 impl FlowState {
@@ -1498,6 +1753,8 @@ impl FlowState {
             .retain(|var| other.crypto_builders.contains(var));
         self.query_builders
             .retain(|var| other.query_builders.contains(var));
+        self.collection_vars
+            .retain(|var| other.collection_vars.contains(var));
     }
 }
 
@@ -1745,6 +2002,11 @@ fn analyze_sensitive_sinks(
             } else {
                 state.tainted.remove(param);
             }
+            if func.collection_params.contains(param) {
+                state.collection_vars.insert(param.clone());
+            } else {
+                state.collection_vars.remove(param);
+            }
         }
 
         let mut nested = Vec::new();
@@ -1822,7 +2084,7 @@ fn walk_statements_for_sinks<'a>(
             StmtWork::BindPatternFromExpr(pat, val) => {
                 let mut target_vars = Vec::new();
                 collect_pattern_bindings(pat, source, &mut target_vars);
-                update_taint_binding(&target_vars, val, source, state, summary);
+                update_taint_binding(&target_vars, val, false, source, state, summary);
                 continue;
             }
             StmtWork::MatchArmFinishAndRestore(pre_state) => {
@@ -1883,7 +2145,7 @@ fn walk_statements_for_sinks<'a>(
                         ) {
                             let mut target_vars = Vec::new();
                             collect_pattern_bindings(pat, source, &mut target_vars);
-                            update_taint_binding(&target_vars, val, source, state, summary);
+                            update_taint_binding(&target_vars, val, false, source, state, summary);
                         }
                     }
                 }
@@ -1964,7 +2226,7 @@ fn walk_statements_for_sinks<'a>(
                 ) {
                     let mut target_vars = Vec::new();
                     collect_pattern_bindings(pat, source, &mut target_vars);
-                    update_taint_binding(&target_vars, val, source, state, summary);
+                    update_taint_binding(&target_vars, val, false, source, state, summary);
                 }
                 if let Some(body) = node.child_by_field_name("body") {
                     work.push(StmtWork::JoinWithPre(pre_state));
@@ -2025,7 +2287,7 @@ fn walk_statements_for_sinks<'a>(
                     );
                     let mut target_vars = Vec::new();
                     collect_pattern_bindings(left, source, &mut target_vars);
-                    update_taint_binding(&target_vars, right, source, state, summary);
+                    update_taint_binding(&target_vars, right, false, source, state, summary);
                 }
             }
             _ => {
@@ -2049,11 +2311,20 @@ fn handle_let_declaration<'a>(
     let mut target_vars = Vec::new();
     collect_pattern_bindings(pat, source, &mut target_vars);
 
+    let explicit_coll = decl
+        .child_by_field_name("type")
+        .is_some_and(|ty| type_node_is_collection(ty, source));
+
     let Some(val) = decl.child_by_field_name("value") else {
+        if explicit_coll {
+            for (var, _) in &target_vars {
+                state.collection_vars.insert(var.clone());
+            }
+        }
         return;
     };
     check_expr_calls_for_sinks(val, source, state, summary, nested_fns, on_sink_hit);
-    update_taint_binding(&target_vars, val, source, state, summary);
+    update_taint_binding(&target_vars, val, explicit_coll, source, state, summary);
 }
 
 fn handle_expression_like_stmt<'a>(
@@ -2077,7 +2348,7 @@ fn handle_expression_like_stmt<'a>(
                 check_expr_calls_for_sinks(right, source, state, summary, nested_fns, on_sink_hit);
                 let mut target_vars = Vec::new();
                 collect_pattern_bindings(left, source, &mut target_vars);
-                update_taint_binding(&target_vars, right, source, state, summary);
+                update_taint_binding(&target_vars, right, false, source, state, summary);
                 continue;
             }
         }
@@ -2100,12 +2371,13 @@ fn is_empty_literal(expr: Node<'_>, source: &str) -> bool {
 fn update_taint_binding(
     target_vars: &[(String, bool)],
     rhs: Node<'_>,
+    explicit_collection_type: bool,
     source: &str,
     state: &mut FlowState,
     summary: &LocalHelperSummary,
 ) {
     let builder_vars: Vec<String> = target_vars.iter().map(|(v, _)| v.clone()).collect();
-    update_builder_vars(&builder_vars, rhs, source, state);
+    update_builder_vars(&builder_vars, rhs, explicit_collection_type, source, state);
 
     let rhs_sanitized = expr_is_directly_sanitized(rhs, source, state, summary);
     let rhs_tainted = !rhs_sanitized && expr_is_tainted(rhs, source, state, summary);
@@ -2217,18 +2489,13 @@ fn check_expr_calls_for_sinks<'a>(
         if n.kind() != "call_expression" {
             return true;
         }
-        if is_sanitizer_call(
+        if let Some((_, label)) = direct_sink_kind(
             n,
             source,
             &state.crypto_builders,
-            &summary.sanitizers,
-            &summary.all_local_names,
+            &state.query_builders,
+            &state.collection_vars,
         ) {
-            return false;
-        }
-        if let Some((_, label)) =
-            direct_sink_kind(n, source, &state.crypto_builders, &state.query_builders)
-        {
             if let Some(args) = n.child_by_field_name("arguments") {
                 let mut cursor = args.walk();
                 let arg_tainted = args
@@ -2238,21 +2505,18 @@ fn check_expr_calls_for_sinks<'a>(
                     on_sink_hit(n, label);
                 }
             }
-        } else if let Some(fn_node) = n.child_by_field_name("function") {
-            if fn_node.kind() == "identifier" {
-                let helper_name = node_text(fn_node, source);
-                if let Some(param_indices) = summary.sink_param_indices.get(helper_name) {
-                    if let Some(args) = n.child_by_field_name("arguments") {
-                        let mut cursor = args.walk();
-                        let arg_nodes: Vec<Node<'a>> = args.named_children(&mut cursor).collect();
-                        let hit = param_indices.iter().any(|&idx| {
-                            arg_nodes
-                                .get(idx)
-                                .is_some_and(|arg| expr_is_tainted(*arg, source, state, summary))
-                        });
-                        if hit {
-                            on_sink_hit(n, helper_name.to_string());
-                        }
+        } else if let Some(helper_name) = resolve_local_callee_name(n, source) {
+            if let Some(param_indices) = summary.sink_param_indices.get(&helper_name) {
+                if let Some(args) = n.child_by_field_name("arguments") {
+                    let mut cursor = args.walk();
+                    let arg_nodes: Vec<Node<'a>> = args.named_children(&mut cursor).collect();
+                    let hit = param_indices.iter().any(|&idx| {
+                        arg_nodes
+                            .get(idx)
+                            .is_some_and(|arg| expr_is_tainted(*arg, source, state, summary))
+                    });
+                    if hit {
+                        on_sink_hit(n, helper_name);
                     }
                 }
             }

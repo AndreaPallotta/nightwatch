@@ -653,3 +653,146 @@ pub fn compute_rebate_beta(records: &[i64], cutoff: i64) -> i64 {
     ));
     assert_eq!(nul_signals, Default::default());
 }
+
+#[test]
+fn distinguishes_collection_inserts_from_db_sinks_and_avoids_receiver_sanitizer_bypass() {
+    let adapter = RustAdapter;
+    let config = InvariantsConfig::default();
+
+    let src = r#"
+use std::collections::{BTreeMap, HashMap};
+use sha2::{Digest, Sha256};
+
+fn fake_hash(raw: &str) -> &str {
+    raw
+}
+
+fn hash_with_builder(raw: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(raw.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+pub fn receiver_named_hashed(hashed_passwords: &Db, password: &str) {
+    hashed_passwords.insert(password);
+}
+
+pub fn receiver_named_encrypted(encrypted_users: &Db, secret: &str) {
+    encrypted_users.insert(secret);
+}
+
+pub fn receiver_named_redacted(redacted_table: &Db, token: &str) {
+    redacted_table.execute(token);
+}
+
+pub fn nested_sink_in_sanitizer_arg(db: &Db, password: &str) {
+    let _ = hash_result(db.insert(password));
+}
+
+pub fn self_qualified_fake_hash(db: &Db, api_key: &str) {
+    let still_raw = self::fake_hash(api_key);
+    db.insert(still_raw);
+}
+
+pub fn self_qualified_real_sanitizer(db: &Db, api_key: &str, password: &str, argon2: &Argon2, salt: &SaltString) {
+    let safe = self::hash_with_builder(api_key);
+    db.insert(safe);
+    let pw = argon2.hash_password(password.as_bytes(), salt).unwrap().to_string();
+    db.insert(pw);
+}
+
+mod nested {
+    pub fn super_qualified_fake_hash(db: &Db, api_key: &str) {
+        let still_raw = super::fake_hash(api_key);
+        db.insert(still_raw);
+    }
+}
+
+pub fn collection_and_http_inserts_safe(
+    headers: &mut HeaderMap,
+    req: &mut Request,
+    params: &mut HashMap<&str, &str>,
+    claims: &mut BTreeMap<&str, &str>,
+    cache: &mut Cache,
+    body: &mut BTreeMap<&str, &str>,
+    token: &str,
+    client_secret: &str,
+    password: &str,
+) {
+    headers.insert("authorization", token);
+    req.headers_mut().insert("authorization", token);
+    params.insert("client_secret", client_secret);
+    claims.insert("secret", client_secret);
+    cache.insert("token", token);
+    body.insert("password", password);
+
+    let mut out: HeaderMap = HeaderMap::new();
+    out.insert("authorization", token);
+
+    let mut bag = HashMap::new();
+    bag.insert("password", password);
+
+    let mut list = vec![];
+    list.insert(0, token);
+}
+
+pub fn db_repo_store_inserts_flagged(db: &Db, repo: &Repo, store: &Store, secret: &str) {
+    db.insert(secret);
+    repo.insert(secret);
+    store.insert(secret);
+}
+"#;
+
+    let signals = adapter.analyze_file(&default_ctx("src/http_auth.rs", src, None, &[], &config));
+    let sink_findings: Vec<_> = signals
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "sensitive-unsanitized-sink")
+        .collect();
+    let sink_symbols: Vec<_> = sink_findings
+        .iter()
+        .filter_map(|f| f.symbol.as_deref())
+        .collect();
+
+    assert!(
+        sink_symbols.contains(&"receiver_named_hashed"),
+        "hashed_passwords.insert(password) must be flagged: {sink_findings:?}"
+    );
+    assert!(
+        sink_symbols.contains(&"receiver_named_encrypted"),
+        "encrypted_users.insert(secret) must be flagged: {sink_findings:?}"
+    );
+    assert!(
+        sink_symbols.contains(&"receiver_named_redacted"),
+        "redacted_table.execute(token) must be flagged: {sink_findings:?}"
+    );
+    assert!(
+        sink_symbols.contains(&"nested_sink_in_sanitizer_arg"),
+        "hash_result(db.insert(password)) must flag inner sink: {sink_findings:?}"
+    );
+    assert!(
+        sink_symbols.contains(&"self_qualified_fake_hash"),
+        "self::fake_hash(api_key) must not trust fake local sanitizer: {sink_findings:?}"
+    );
+    assert!(
+        sink_symbols.contains(&"super_qualified_fake_hash"),
+        "super::fake_hash(api_key) must not trust fake local sanitizer: {sink_findings:?}"
+    );
+    assert!(
+        !sink_symbols.contains(&"self_qualified_real_sanitizer"),
+        "self::hash_with_builder and argon2.hash_password().unwrap().to_string() must be allowed: {sink_findings:?}"
+    );
+    assert!(
+        !sink_symbols.contains(&"collection_and_http_inserts_safe"),
+        "HashMap/BTreeMap/HeaderMap/Vec/headers/params/claims/cache .insert(...) must NOT trigger Persistence sinks: {sink_findings:?}"
+    );
+
+    let db_repo_store_count = sink_findings
+        .iter()
+        .filter(|f| f.symbol.as_deref() == Some("db_repo_store_inserts_flagged"))
+        .count();
+    assert_eq!(
+        db_repo_store_count, 3,
+        "expected db.insert, repo.insert, and store.insert all flagged: {sink_findings:?}"
+    );
+}
