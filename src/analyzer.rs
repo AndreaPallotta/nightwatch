@@ -121,19 +121,21 @@ pub fn run_scan_since(
     let mut seen_disputes: HashSet<(String, String, Option<String>)> = HashSet::new();
 
     for finding in raw_findings {
-        if is_finding_allowlisted(&finding, &config) {
-            continue;
-        }
-        if let Some(dispute) = disputes.iter().rev().find(|d| d.matches_finding(&finding)) {
-            let key = (
-                dispute.rule_id.clone(),
-                dispute.file.clone(),
-                dispute.symbol.clone(),
-            );
-            if seen_disputes.insert(key) {
-                disputed_suppressions.push(dispute.clone());
+        if finding.rule_id != "invariant-tamper" {
+            if is_finding_allowlisted(&finding, &config) {
+                continue;
             }
-            continue;
+            if let Some(dispute) = disputes.iter().rev().find(|d| d.matches_finding(&finding)) {
+                let key = (
+                    dispute.rule_id.clone(),
+                    dispute.file.clone(),
+                    dispute.symbol.clone(),
+                );
+                if seen_disputes.insert(key) {
+                    disputed_suppressions.push(dispute.clone());
+                }
+                continue;
+            }
         }
         findings.push(finding);
     }
@@ -176,11 +178,16 @@ pub fn is_finding_allowlisted(finding: &Finding, config: &InvariantsConfig) -> b
 }
 
 /// Returns `true` when `finding` is suppressed by either `config.allowlist` or an exact-triple `DisputeEntry`.
+///
+/// `invariant-tamper` findings are never suppressible.
 pub fn is_finding_suppressed(
     finding: &Finding,
     config: &InvariantsConfig,
     disputes: &[DisputeEntry],
 ) -> bool {
+    if finding.rule_id == "invariant-tamper" {
+        return false;
+    }
     is_finding_allowlisted(finding, config) || disputes.iter().any(|d| d.matches_finding(finding))
 }
 

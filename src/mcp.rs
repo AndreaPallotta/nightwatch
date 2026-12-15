@@ -440,6 +440,12 @@ fn call_dispute_finding(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let symbol = args
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let since_ref = args
         .since_ref
         .as_deref()
@@ -448,14 +454,14 @@ fn call_dispute_finding(
 
     let target = match (rule_id, file, finding_id) {
         (Some(rule), Some(path), provided_id) => {
-            let expected_id = Finding::make_id(rule, path, args.symbol.as_deref());
+            let expected_id = Finding::make_id(rule, path, symbol.as_deref());
             if let Some(fid) = provided_id {
                 if fid != expected_id {
                     return tool_error(
                         req_id,
                         format!(
                             "finding_id '{fid}' does not match ({rule}, {path}, {:?}) (expected '{expected_id}')",
-                            args.symbol
+                            symbol
                         ),
                     );
                 }
@@ -464,7 +470,7 @@ fn call_dispute_finding(
                 finding_id: expected_id,
                 rule_id: rule.to_string(),
                 file: path.to_string(),
-                symbol: args.symbol,
+                symbol,
             }
         }
         (None, None, Some(fid)) => {
@@ -491,6 +497,13 @@ fn call_dispute_finding(
             );
         }
     };
+
+    if target.rule_id == "invariant-tamper" {
+        return tool_error(
+            req_id,
+            "Cannot dispute 'invariant-tamper': modifications to .nightwatch/invariants.toml are non-disputable",
+        );
+    }
 
     let entry = DisputeEntry::new(
         target.finding_id,

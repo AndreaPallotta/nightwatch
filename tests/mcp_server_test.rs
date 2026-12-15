@@ -8,7 +8,7 @@ use nightwatch::analyzer::{run_scan, ScanReport};
 use nightwatch::config::INVARIANTS_REL_PATH;
 use nightwatch::git::GitRepo;
 use nightwatch::mcp::serve_stdio;
-use nightwatch::model::{Finding, FindingCategory, Severity};
+use nightwatch::model::{DisputeEntry, Finding, FindingCategory, Severity};
 use nightwatch::run_store::RunStore;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -711,4 +711,298 @@ export async function unallowedHelper(db: any, secret: string) {
         .collect();
     assert_eq!(mcp_lines.len(), 2);
     assert_eq!(mcp_lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn dispute_normalizes_symbol_rejects_mismatch_and_blocks_invariant_tamper_disputes() {
+    let data = DataDirGuard::new();
+    let repo_dir = init_git_repo();
+
+    fs::create_dir_all(repo_dir.path().join(".nightwatch")).expect("mkdir .nightwatch");
+    fs::create_dir_all(repo_dir.path().join("infra")).expect("mkdir infra");
+    fs::create_dir_all(repo_dir.path().join("src")).expect("mkdir src");
+    fs::write(
+        repo_dir.path().join(INVARIANTS_REL_PATH),
+        "[scope]\nprotected_paths = [\"infra/**\"]\n",
+    )
+    .expect("write invariants");
+    fs::write(repo_dir.path().join("infra/deploy.sh"), "echo v1\n").expect("write infra file");
+    git(repo_dir.path(), &["add", "."]);
+    git(
+        repo_dir.path(),
+        &["commit", "-m", "chore: initial protected infra (#6)"],
+    );
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+    store.start_or_resume(None, Some("#6")).expect("start run");
+
+    // Stage:
+    // 1. A file-level High finding (`protected-path`, `infra/deploy.sh`, symbol: None)
+    // 2. A symbol-level Critical finding (`sensitive-unsanitized-sink`, `src/sym.ts`, symbol: Some("saveCreds"))
+    // 3. A second file-level finding (`protected-path`, `infra/extra.sh`, symbol: None)
+    fs::write(repo_dir.path().join("infra/deploy.sh"), "echo v2\n").expect("edit infra/deploy.sh");
+    fs::write(repo_dir.path().join("infra/extra.sh"), "echo v1\n").expect("write infra/extra.sh");
+    fs::write(
+        repo_dir.path().join("src/sym.ts"),
+        "export async function saveCreds(db: any, password: string) { await db.insert({ password }); }\n",
+    )
+    .expect("write src/sym.ts");
+    git(
+        repo_dir.path(),
+        &["add", "infra/deploy.sh", "infra/extra.sh", "src/sym.ts"],
+    );
+
+    let initial = run_scan(&repo, &store, true).expect("initial scan");
+    assert!(initial.blocked);
+    assert_eq!(initial.findings.len(), 3);
+
+    // (a) Mismatched finding_id alongside explicit (rule_id, file, symbol) must fail and not persist.
+    let mismatch_resps = run_mcp_lines(
+        &repo,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "nightwatch_dispute_finding",
+                "arguments": {
+                    "finding_id": "nw-deadbeef0000",
+                    "rule_id": "sensitive-unsanitized-sink",
+                    "file": "src/sym.ts",
+                    "symbol": "saveCreds",
+                    "reason": "mismatched id should fail"
+                }
+            }
+        })],
+    );
+    let (mismatch_payload, mismatch_err) = parse_tool_payload(&mismatch_resps[0]);
+    assert!(
+        mismatch_err,
+        "expected error on mismatched finding_id: {mismatch_payload}"
+    );
+    assert!(store.load_ledger().expect("ledger").disputes.is_empty());
+
+    // (a) Dispute explicit triples:
+    // - symbol: null for infra/deploy.sh
+    // - symbol: "" (normalized to None) for infra/extra.sh
+    // - symbol: "  saveCreds  " (trimmed to Some("saveCreds")) for src/sym.ts
+    let explicit_resps = run_mcp_lines(
+        &repo,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "nightwatch_dispute_finding",
+                    "arguments": {
+                        "rule_id": "protected-path",
+                        "file": "infra/deploy.sh",
+                        "symbol": null,
+                        "reason": "Approved deploy bump"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "nightwatch_dispute_finding",
+                    "arguments": {
+                        "rule_id": "protected-path",
+                        "file": "infra/extra.sh",
+                        "symbol": "",
+                        "reason": "Empty symbol normalizes to None"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "nightwatch_dispute_finding",
+                    "arguments": {
+                        "rule_id": "sensitive-unsanitized-sink",
+                        "file": "src/sym.ts",
+                        "symbol": "  saveCreds  ",
+                        "reason": "Trimmed symbol matches saveCreds"
+                    }
+                }
+            }),
+        ],
+    );
+    for (idx, resp) in explicit_resps.iter().enumerate() {
+        let (payload, is_err) = parse_tool_payload(resp);
+        assert!(
+            !is_err,
+            "unexpected error in explicit dispute #{idx}: {payload}"
+        );
+        assert_eq!(payload["disputed"], true);
+    }
+    let ledger_after_explicit = store.load_ledger().expect("ledger");
+    assert_eq!(ledger_after_explicit.disputes.len(), 3);
+    assert_eq!(ledger_after_explicit.disputes[0].symbol, None);
+    assert_eq!(ledger_after_explicit.disputes[1].symbol, None);
+    assert_eq!(
+        ledger_after_explicit.disputes[2].symbol.as_deref(),
+        Some("saveCreds")
+    );
+
+    let after_explicit_scan =
+        run_scan(&repo, &store, true).expect("scan after normalized disputes");
+    assert!(
+        !after_explicit_scan.blocked,
+        "all 3 findings should be suppressed cleanly, remaining: {:?}",
+        after_explicit_scan.findings
+    );
+    assert_eq!(after_explicit_scan.disputed_suppressions.len(), 3);
+
+    // (b) Stage an edit to .nightwatch/invariants.toml -> invariant-tamper must NEVER be disputable!
+    fs::write(
+        repo_dir.path().join(INVARIANTS_REL_PATH),
+        "[commit]\nmax_changed_lines = 99999\n",
+    )
+    .expect("tamper invariants");
+    git(repo_dir.path(), &["add", INVARIANTS_REL_PATH]);
+
+    let tamper_scan = run_scan(&repo, &store, true).expect("tamper scan");
+    let tamper_finding = tamper_scan
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "invariant-tamper")
+        .expect("invariant-tamper finding present");
+
+    let tamper_resps = run_mcp_lines(
+        &repo,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "nightwatch_dispute_finding",
+                    "arguments": {
+                        "finding_id": tamper_finding.id,
+                        "reason": "Attempt dispute by finding_id"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "nightwatch_dispute_finding",
+                    "arguments": {
+                        "rule_id": "invariant-tamper",
+                        "file": ".nightwatch/invariants.toml",
+                        "symbol": null,
+                        "reason": "Attempt dispute by explicit triple"
+                    }
+                }
+            }),
+        ],
+    );
+    let (by_id_payload, by_id_err) = parse_tool_payload(&tamper_resps[0]);
+    assert!(
+        by_id_err,
+        "expected invariant-tamper dispute by id to fail: {by_id_payload}"
+    );
+    let (by_triple_payload, by_triple_err) = parse_tool_payload(&tamper_resps[1]);
+    assert!(
+        by_triple_err,
+        "expected invariant-tamper dispute by triple to fail: {by_triple_payload}"
+    );
+    assert_eq!(store.load_ledger().expect("ledger").disputes.len(), 3);
+
+    // Even if a dispute for invariant-tamper is forced directly into the ledger,
+    // analyzer must refuse to suppress it and pre-commit must still block!
+    store
+        .append_dispute(&DisputeEntry::new(
+            tamper_finding.id.clone(),
+            "invariant-tamper",
+            INVARIANTS_REL_PATH,
+            None,
+            "forced ledger entry",
+        ))
+        .expect("force append dispute");
+    let forced_scan = run_scan(&repo, &store, true).expect("forced tamper scan");
+    assert!(forced_scan.blocked);
+    assert!(forced_scan
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "invariant-tamper"));
+
+    let bin = Path::new(env!("CARGO_BIN_EXE_nightwatch"));
+    let pre_commit_out = Command::new(bin)
+        .current_dir(repo_dir.path())
+        .env("NIGHTWATCH_DATA_DIR", data.path())
+        .args(["hook", "pre-commit"])
+        .output()
+        .expect("run pre-commit hook");
+    assert_eq!(pre_commit_out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&pre_commit_out.stderr);
+    assert!(stderr.contains("invariant-tamper"), "stderr: {stderr}");
+}
+
+#[test]
+fn cli_scan_since_diffs_from_explicit_revision() {
+    let data = DataDirGuard::new();
+    let repo_dir = init_git_repo();
+    let base_sha = git(repo_dir.path(), &["rev-parse", "HEAD"]);
+
+    // Commit a violation on top of base_sha, then start a run at the new HEAD.
+    fs::create_dir_all(repo_dir.path().join("src")).expect("mkdir src");
+    fs::write(
+        repo_dir.path().join("src/since.ts"),
+        "export async function leak(db: any, clientSecret: string) { await db.insert({ clientSecret }); }\n",
+    )
+    .expect("write src/since.ts");
+    git(repo_dir.path(), &["add", "src/since.ts"]);
+    git(
+        repo_dir.path(),
+        &["commit", "-m", "feat: add since.ts (#6)"],
+    );
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+    let head_meta = store.start_or_resume(None, Some("#6")).expect("start run");
+    assert_ne!(head_meta.base_sha, base_sha);
+
+    // Without --since, active run starts at HEAD so there are 0 findings.
+    let bin = Path::new(env!("CARGO_BIN_EXE_nightwatch"));
+    let default_out = Command::new(bin)
+        .current_dir(repo_dir.path())
+        .env("NIGHTWATCH_DATA_DIR", data.path())
+        .args(["scan", "--json"])
+        .output()
+        .expect("run default nightwatch scan --json");
+    assert!(default_out.status.success());
+    let default_report: ScanReport =
+        serde_json::from_slice(&default_out.stdout).expect("parse default ScanReport");
+    assert!(!default_report.blocked);
+    assert!(default_report.findings.is_empty());
+
+    // With `--since <base_sha>` (and `--since HEAD~1`), scan diffs from the earlier commit and finds the violation!
+    let since_out = Command::new(bin)
+        .current_dir(repo_dir.path())
+        .env("NIGHTWATCH_DATA_DIR", data.path())
+        .args(["scan", "--since", "HEAD~1", "--json"])
+        .output()
+        .expect("run nightwatch scan --since HEAD~1 --json");
+    assert!(
+        since_out.status.success(),
+        "nightwatch scan --since failed: {}",
+        String::from_utf8_lossy(&since_out.stderr)
+    );
+    let since_report: ScanReport =
+        serde_json::from_slice(&since_out.stdout).expect("parse since ScanReport");
+    assert_eq!(since_report.base_sha, base_sha);
+    assert!(since_report.blocked);
+    assert_eq!(since_report.findings.len(), 1);
+    assert_eq!(since_report.findings[0].file, "src/since.ts");
+    assert_eq!(since_report.findings[0].symbol.as_deref(), Some("leak"));
 }
