@@ -1,3 +1,5 @@
+pub mod adapter;
+pub mod adapters;
 pub mod baseline;
 pub mod commit_guard;
 pub mod config;
