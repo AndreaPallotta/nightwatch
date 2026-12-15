@@ -332,34 +332,31 @@ fn check_local_markdown_message(
         )];
     }
 
-    // Fallback when no explicit `.md` path was provided and a task-ID regex pattern is configured.
-    if candidates.is_empty() {
-        if let Some(raw_pat) = pattern.map(str::trim).filter(|s| !s.is_empty()) {
-            let re = match Regex::new(raw_pat) {
-                Ok(re) => re,
-                Err(err) => {
-                    return vec![commit_msg_finding(
-                        "commit-missing-issue",
-                        format!("Invalid [tracker].pattern regex '{raw_pat}': {err}"),
-                    )];
-                }
-            };
-            for m in re.find_iter(cleaned) {
-                let task_id = m.as_str();
-                for rel in [
-                    format!("{task_id}.md"),
-                    format!("docs/tasks/{task_id}.md"),
-                    format!("tasks/{task_id}.md"),
-                    format!("docs/{task_id}.md"),
-                ] {
-                    if let MarkdownPathCheck::Valid(norm) =
-                        verify_repo_markdown_path(repo_root, &rel)
-                    {
-                        if !verified_paths.contains(&norm) {
-                            verified_paths.push(norm);
-                        }
-                        break;
+    // Also resolve configured task-ID regex matches to repository `.md` files even when
+    // incidental `.md` paths (e.g. `README.md`) appear in the commit message.
+    if let Some(raw_pat) = pattern.map(str::trim).filter(|s| !s.is_empty()) {
+        let re = match Regex::new(raw_pat) {
+            Ok(re) => re,
+            Err(err) => {
+                return vec![commit_msg_finding(
+                    "commit-missing-issue",
+                    format!("Invalid [tracker].pattern regex '{raw_pat}': {err}"),
+                )];
+            }
+        };
+        for m in re.find_iter(cleaned) {
+            let task_id = m.as_str();
+            for rel in [
+                format!("{task_id}.md"),
+                format!("docs/tasks/{task_id}.md"),
+                format!("tasks/{task_id}.md"),
+                format!("docs/{task_id}.md"),
+            ] {
+                if let MarkdownPathCheck::Valid(norm) = verify_repo_markdown_path(repo_root, &rel) {
+                    if !verified_paths.contains(&norm) {
+                        verified_paths.push(norm);
                     }
+                    break;
                 }
             }
         }

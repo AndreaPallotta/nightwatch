@@ -629,7 +629,8 @@ fn handles_staged_baseline_warnings_marker_preservation_and_config_errors() {
         "expected comment-only md path to fail commit-msg"
     );
 
-    // local_markdown with task ID regex pattern fallback resolves docs/tasks/TASK-01.md
+    // local_markdown with task ID regex pattern resolves docs/tasks/TASK-01.md even when
+    // incidental .md paths (like README.md) are also mentioned in the commit message
     let mut task_id_cfg = InvariantsConfig::default();
     task_id_cfg.tracker.mode = "local_markdown".to_string();
     task_id_cfg.tracker.pattern = Some(r"TASK-\d+".to_string());
@@ -638,6 +639,13 @@ fn handles_staged_baseline_warnings_marker_preservation_and_config_errors() {
         &task_id_cfg,
         Some("TASK-01"),
         "feat: finish TASK-01"
+    )
+    .is_empty());
+    assert!(check_commit_message(
+        repo_dir.path(),
+        &task_id_cfg,
+        Some("TASK-01"),
+        "feat: finish TASK-01 (updated README.md)"
     )
     .is_empty());
 
