@@ -524,3 +524,180 @@ fn secret_literal_guard_catches_high_confidence_tokens_without_echoing_raw_secre
     let lines: Vec<usize> = secrets.iter().filter_map(|f| f.line).collect();
     assert_eq!(lines, vec![2, 3, 4, 5, 6]);
 }
+
+#[test]
+fn detect_cmake_deps_handles_diverged_shorter_working_tree_without_panicking() {
+    let repo_dir = init_git_repo();
+    fs::write(
+        repo_dir.path().join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\n\
+         project(app)\n\
+         set(A 1)\n\
+         set(B 2)\n\
+         set(C 3)\n\
+         set(D 4)\n\
+         set(E 5)\n\
+         set(F 6)\n\
+         set(G 7)\n\
+         find_package(ZLIB REQUIRED)\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", "CMakeLists.txt"]);
+    git(repo_dir.path(), &["commit", "-m", "chore: cmake"]);
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let base_sha = repo.head_sha().expect("head sha");
+
+    // Stage two hunks: hunk 1 edits line 2, hunk 2 adds a multi-line find_package at lines 11-13
+    fs::write(
+        repo_dir.path().join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\n\
+         project(app_v2)\n\
+         set(A 1)\n\
+         set(B 2)\n\
+         set(C 3)\n\
+         set(D 4)\n\
+         set(E 5)\n\
+         set(F 6)\n\
+         set(G 7)\n\
+         find_package(ZLIB REQUIRED)\n\
+         find_package(\n\
+           OpenSSL REQUIRED\n\
+         )\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", "CMakeLists.txt"]);
+
+    // Shorten the working-tree CMakeLists.txt while keeping line 2 matching hunk 1!
+    fs::write(
+        repo_dir.path().join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\n\
+         project(app_v2)\n",
+    )
+    .unwrap();
+
+    let diff = repo.diff_since(&base_sha, true).expect("staged diff_since");
+    let findings = run_baseline_guards(&repo, &InvariantsConfig::default(), &diff);
+    // Must not panic even when working-tree file is shorter than staged hunk 2 line numbers,
+    // and must still detect the staged multi-line OpenSSL dependency from the staged hunk.
+    assert!(findings.iter().all(|f| f.file == "CMakeLists.txt"));
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.rule_id == "new-dependency" && f.symbol.as_deref() == Some("OpenSSL")),
+        "expected OpenSSL finding in {findings:?}"
+    );
+
+    // Also verify when `find_package(` already existed before line 12 and working tree is shortened,
+    // no out-of-bounds panic occurs when inspecting line 12.
+    fs::write(
+        repo_dir.path().join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\n\
+         project(app)\n\
+         set(A 1)\n\
+         set(B 2)\n\
+         set(C 3)\n\
+         set(D 4)\n\
+         set(E 5)\n\
+         set(F 6)\n\
+         set(G 7)\n\
+         find_package(\n\
+         )\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", "CMakeLists.txt"]);
+    git(
+        repo_dir.path(),
+        &["commit", "-m", "chore: empty find_package"],
+    );
+    let base2 = repo.head_sha().expect("base2");
+    fs::write(
+        repo_dir.path().join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\n\
+         project(app_v3)\n\
+         set(A 1)\n\
+         set(B 2)\n\
+         set(C 3)\n\
+         set(D 4)\n\
+         set(E 5)\n\
+         set(F 6)\n\
+         set(G 7)\n\
+         find_package(\n\
+           OpenSSL REQUIRED\n\
+         )\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", "CMakeLists.txt"]);
+    fs::write(
+        repo_dir.path().join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\n\
+         project(app_v3)\n",
+    )
+    .unwrap();
+    let diff2 = repo.diff_since(&base2, true).expect("diff2");
+    let _ = run_baseline_guards(&repo, &InvariantsConfig::default(), &diff2);
+}
+
+#[test]
+fn pyproject_handles_pep508_extras_and_environment_markers_cleanly() {
+    let repo_dir = init_git_repo();
+    fs::write(
+        repo_dir.path().join("pyproject.toml"),
+        "[project]\n\
+         name = \"svc\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+           \"httpx>=0.25\",\n\
+         ]\n\
+         \n\
+         [project.optional-dependencies]\n\
+         dev = [\n\
+           \"pytest>=8.0\",\n\
+         ]\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", "pyproject.toml"]);
+    git(repo_dir.path(), &["commit", "-m", "chore: pyproject"]);
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let base_sha = repo.head_sha().expect("head sha");
+
+    fs::write(
+        repo_dir.path().join("pyproject.toml"),
+        "[project]\n\
+         name = \"svc\"\n\
+         version = \"0.1.0\"\n\
+         classifiers = [\n\
+           \"Development Status :: 4 - Beta\",\n\
+         ]\n\
+         dependencies = [\n\
+           \"httpx>=0.25\",\n\
+           \"uvicorn[standard]>=0.30\",\n\
+           \"fastapi>=0.115\",\n\
+           \"tomli>=1.1.0; python_version < '3.11'\",\n\
+           \"pywin32; sys_platform == 'win32'\",\n\
+         ]\n\
+         \n\
+         [project.optional-dependencies]\n\
+         dev = [\n\
+           \"pytest>=8.0\",\n\
+           'ruff[lint]>=0.6; python_version >= \"3.10\"',\n\
+           \"mypy>=1.11\",\n\
+         ]\n",
+    )
+    .unwrap();
+
+    let diff = repo.diff_since(&base_sha, false).expect("diff_since");
+    let findings = run_baseline_guards(&repo, &InvariantsConfig::default(), &diff);
+    let mut deps: Vec<String> = findings
+        .iter()
+        .filter(|f| f.rule_id == "new-dependency" && f.file == "pyproject.toml")
+        .filter_map(|f| f.symbol.clone())
+        .collect();
+    deps.sort();
+
+    assert_eq!(
+        deps,
+        vec!["fastapi", "mypy", "pywin32", "ruff", "tomli", "uvicorn",]
+    );
+}

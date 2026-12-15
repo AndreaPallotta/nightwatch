@@ -248,9 +248,10 @@ fn load_consistent_disk_lines(
     let bytes = fs::read(repo_root.join(rel_path)).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
-    if let Some((first_ln, first_txt)) = added_lines.first() {
-        let on_disk = lines.get(first_ln.saturating_sub(1))?;
-        if on_disk.trim() != first_txt.trim() {
+    for &(ln, txt) in added_lines {
+        let idx = ln.checked_sub(1)?;
+        let on_disk = lines.get(idx)?;
+        if on_disk.trim() != txt.trim() {
             return None;
         }
     }
@@ -531,12 +532,11 @@ fn extract_toml_kv_key(line: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
-fn toml_brace_delta(code: &str) -> isize {
+fn for_each_unquoted_toml_char(code: &str, mut visit: impl FnMut(usize, char) -> bool) {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
-    let mut delta = 0isize;
-    for ch in code.chars() {
+    for (idx, ch) in code.char_indices() {
         if escaped {
             escaped = false;
             continue;
@@ -553,15 +553,35 @@ fn toml_brace_delta(code: &str) -> isize {
             in_single = !in_single;
             continue;
         }
-        if !in_double && !in_single {
-            match ch {
-                '{' => delta += 1,
-                '}' => delta -= 1,
-                _ => {}
-            }
+        if !in_double && !in_single && !visit(idx, ch) {
+            break;
         }
     }
+}
+
+fn toml_delim_delta(code: &str, open: char, close: char) -> isize {
+    let mut delta = 0isize;
+    for_each_unquoted_toml_char(code, |_, ch| {
+        if ch == open {
+            delta += 1;
+        } else if ch == close {
+            delta -= 1;
+        }
+        true
+    });
     delta
+}
+
+fn toml_has_unquoted_char(code: &str, target: char) -> bool {
+    let mut found = false;
+    for_each_unquoted_toml_char(code, |_, ch| {
+        if ch == target {
+            found = true;
+            return false;
+        }
+        true
+    });
+    found
 }
 
 fn detect_cargo_toml_deps(
@@ -592,7 +612,7 @@ fn detect_cargo_toml_deps(
                     return (current.clone(), 0);
                 }
                 let depth_at_start = brace_depth.max(0) as usize;
-                brace_depth = (brace_depth + toml_brace_delta(code)).max(0);
+                brace_depth = (brace_depth + toml_delim_delta(code, '{', '}')).max(0);
                 (current.clone(), depth_at_start)
             })
             .collect()
@@ -620,7 +640,7 @@ fn detect_cargo_toml_deps(
             .unwrap_or_else(|| {
                 let d = fallback_depth.max(0) as usize;
                 fallback_depth =
-                    (fallback_depth + toml_brace_delta(strip_toml_comment(text))).max(0);
+                    (fallback_depth + toml_delim_delta(strip_toml_comment(text), '{', '}')).max(0);
                 (fallback_section.clone(), d)
             });
 
@@ -642,22 +662,92 @@ enum PyProjectContext {
     DepsArray,
 }
 
-fn quoted_pkg_spec_re() -> &'static Regex {
+fn pep508_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"["']([A-Za-z0-9][A-Za-z0-9._-]*)"#).expect("valid regex"))
+    RE.get_or_init(|| Regex::new(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)").expect("valid regex"))
+}
+
+fn extract_toml_string_literals(code: &str) -> Vec<String> {
+    let mut literals = Vec::new();
+    let mut chars = code.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                let mut value = String::new();
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if escaped {
+                        value.push(c);
+                        escaped = false;
+                        continue;
+                    }
+                    if c == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if c == '"' {
+                        break;
+                    }
+                    value.push(c);
+                }
+                literals.push(value);
+            }
+            '\'' => {
+                let mut value = String::new();
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    value.push(c);
+                }
+                literals.push(value);
+            }
+            _ => {}
+        }
+    }
+    literals
+}
+
+fn array_rhs_slice(code: &str) -> &str {
+    if extract_toml_kv_key(code).is_some() {
+        let mut split_at = None;
+        for_each_unquoted_toml_char(code, |idx, ch| {
+            if ch == '=' {
+                split_at = Some(idx + 1);
+                return false;
+            }
+            true
+        });
+        if let Some(pos) = split_at {
+            return &code[pos..];
+        }
+    }
+    code
+}
+
+fn extract_pep508_array_pkgs(code: &str) -> Vec<String> {
+    let slice = array_rhs_slice(code);
+    extract_toml_string_literals(slice)
+        .into_iter()
+        .filter_map(|elem| {
+            pep508_name_re()
+                .captures(&elem)
+                .map(|cap| cap[1].to_string())
+        })
+        .collect()
 }
 
 fn compute_pyproject_contexts(lines: &[String]) -> Vec<PyProjectContext> {
     let mut contexts = Vec::with_capacity(lines.len());
     let mut table = String::new();
-    let mut in_deps_array = false;
+    let mut array_bracket_depth = 0isize;
     let mut poetry_brace_depth = 0isize;
 
     for line in lines {
         let code = strip_toml_comment(line).trim();
         if !code.starts_with("[[") && code.starts_with('[') && code.ends_with(']') {
             table = split_toml_table_segments(&code[1..code.len() - 1]).join(".");
-            in_deps_array = false;
+            array_bracket_depth = 0;
             poetry_brace_depth = 0;
             contexts.push(PyProjectContext::Other);
             continue;
@@ -672,41 +762,35 @@ fn compute_pyproject_contexts(lines: &[String]) -> Vec<PyProjectContext> {
             } else {
                 contexts.push(PyProjectContext::Other);
             }
-            poetry_brace_depth = (poetry_brace_depth + toml_brace_delta(code)).max(0);
+            poetry_brace_depth = (poetry_brace_depth + toml_delim_delta(code, '{', '}')).max(0);
             continue;
         }
 
         let is_pep621_array_table =
             table == "project.optional-dependencies" || table == "dependency-groups";
         let starts_deps_array = if table == "project" {
-            extract_toml_kv_key(code).as_deref() == Some("dependencies") && code.contains('[')
+            extract_toml_kv_key(code).as_deref() == Some("dependencies")
+                && toml_has_unquoted_char(code, '[')
         } else {
-            is_pep621_array_table && extract_toml_kv_key(code).is_some() && code.contains('[')
+            is_pep621_array_table
+                && extract_toml_kv_key(code).is_some()
+                && toml_has_unquoted_char(code, '[')
         };
 
-        if starts_deps_array {
-            in_deps_array = true;
-        }
-        let ctx = if in_deps_array {
+        let in_deps_array = array_bracket_depth > 0 || starts_deps_array;
+        contexts.push(if in_deps_array {
             PyProjectContext::DepsArray
         } else {
             PyProjectContext::Other
-        };
-        contexts.push(ctx);
+        });
 
         if in_deps_array {
-            let bracket_delta: isize = code
-                .chars()
-                .map(|c| match c {
-                    '[' => 1,
-                    ']' => -1,
-                    _ => 0,
-                })
-                .sum();
-            // Handle single-line or closing bracket line cleanly
-            if code.contains(']') && (!starts_deps_array || bracket_delta <= 0) {
-                in_deps_array = false;
-            }
+            let rhs = if starts_deps_array {
+                array_rhs_slice(code)
+            } else {
+                code
+            };
+            array_bracket_depth = (array_bracket_depth + toml_delim_delta(rhs, '[', ']')).max(0);
         }
     }
     contexts
@@ -719,11 +803,12 @@ fn detect_pyproject_deps(
 ) -> Vec<(String, usize)> {
     let mut removed_pkgs: HashSet<String> = HashSet::new();
     for line in removed_lines {
-        if let Some(k) = extract_toml_kv_key(line) {
+        let code = strip_toml_comment(line);
+        if let Some(k) = extract_toml_kv_key(code) {
             removed_pkgs.insert(k.to_ascii_lowercase());
         }
-        for cap in quoted_pkg_spec_re().captures_iter(strip_toml_comment(line)) {
-            removed_pkgs.insert(cap[1].to_ascii_lowercase());
+        for pkg in extract_pep508_array_pkgs(code) {
+            removed_pkgs.insert(pkg.to_ascii_lowercase());
         }
     }
 
@@ -748,7 +833,10 @@ fn detect_pyproject_deps(
                         && fallback_table.ends_with(".dependencies"))
                 {
                     PyProjectContext::PoetryDeps
-                } else if extract_toml_kv_key(code).is_none() && quoted_pkg_spec_re().is_match(code)
+                } else if (extract_toml_kv_key(code).is_none()
+                    || (extract_toml_kv_key(code).as_deref() == Some("dependencies")
+                        && toml_has_unquoted_char(code, '[')))
+                    && !extract_pep508_array_pkgs(code).is_empty()
                 {
                     PyProjectContext::DepsArray
                 } else {
@@ -766,13 +854,12 @@ fn detect_pyproject_deps(
                 }
             }
             PyProjectContext::DepsArray => {
-                for cap in quoted_pkg_spec_re().captures_iter(code) {
-                    let pkg = &cap[1];
+                for pkg in extract_pep508_array_pkgs(code) {
                     let lower = pkg.to_ascii_lowercase();
                     if lower == "dependencies" || removed_pkgs.contains(&lower) {
                         continue;
                     }
-                    deps.push((pkg.to_string(), line_no));
+                    deps.push((pkg, line_no));
                 }
             }
             PyProjectContext::Other => {}
@@ -896,20 +983,31 @@ fn detect_cmake_deps(
             }
             continue;
         }
-        // Handle multi-line `find_package(\n  OpenSSL REQUIRED\n)` when disk context is available.
-        if let Some(lines) = disk_lines {
-            if line_no >= 2 {
-                let prev = lines[line_no - 2].split('#').next().unwrap_or("").trim();
-                let prev_lower = prev.to_ascii_lowercase();
-                if prev_lower.ends_with("find_package(")
-                    || prev_lower.ends_with("fetchcontent_declare(")
-                    || prev_lower.ends_with("externalproject_add(")
-                {
-                    if let Some(pkg) = code.split_whitespace().next() {
-                        let pkg_clean = pkg.trim_end_matches(')');
-                        if !pkg_clean.is_empty() && !removed_pkgs.contains(pkg_clean) {
-                            deps.push((pkg_clean.to_string(), line_no));
-                        }
+        // Handle multi-line `find_package(\n  OpenSSL REQUIRED\n)` safely.
+        let prev_line = if let Some(lines) = disk_lines {
+            line_no
+                .checked_sub(2)
+                .and_then(|idx| lines.get(idx))
+                .map(String::as_str)
+        } else {
+            line_no.checked_sub(1).and_then(|prev_no| {
+                added_lines
+                    .iter()
+                    .find(|(ln, _)| *ln == prev_no)
+                    .map(|(_, txt)| *txt)
+            })
+        };
+        if let Some(prev_raw) = prev_line {
+            let prev = prev_raw.split('#').next().unwrap_or("").trim();
+            let prev_lower = prev.to_ascii_lowercase();
+            if prev_lower.ends_with("find_package(")
+                || prev_lower.ends_with("fetchcontent_declare(")
+                || prev_lower.ends_with("externalproject_add(")
+            {
+                if let Some(pkg) = code.split_whitespace().next() {
+                    let pkg_clean = pkg.trim_end_matches(')');
+                    if !pkg_clean.is_empty() && !removed_pkgs.contains(pkg_clean) {
+                        deps.push((pkg_clean.to_string(), line_no));
                     }
                 }
             }
