@@ -681,3 +681,76 @@ pub fn unreferenced_pub_fn() -> i32 {
     assert_eq!(unborn_briefing.stats.commits_count, 1);
     assert_eq!(unborn_briefing.stats.files_changed, 1);
 }
+
+#[test]
+fn save_briefing_uses_flock_and_skips_unstarted_runs() {
+    let _data = DataDirGuard::new();
+    let (_tmp, repo_dir) = init_git_repo(Some("unstarted-briefing"));
+    let repo = GitRepo::open(&repo_dir).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+    let bin = env!("CARGO_BIN_EXE_nightwatch");
+
+    // 1. Unstarted repo (no meta.json): save_briefing and CLI `nightwatch briefing` must skip
+    // persisting `briefing.md` into `run_dir` so unstarted repos don't leave partial run state.
+    assert!(!store.run_dir().join("meta.json").exists());
+    let skipped = store
+        .save_briefing("# Ad-hoc Briefing\n")
+        .expect("save_briefing on unstarted repo");
+    assert!(
+        skipped.is_none(),
+        "expected Ok(None) when meta.json is absent, got: {skipped:?}"
+    );
+    assert!(!store.run_dir().join("briefing.md").exists());
+    assert!(!store.run_dir().join("briefing.md.tmp").exists());
+
+    let unstarted_out = Command::new(bin)
+        .args(["--repo", repo_dir.to_str().unwrap(), "briefing"])
+        .output()
+        .expect("run nightwatch briefing on unstarted repo");
+    assert!(unstarted_out.status.success());
+    let unstarted_stdout = String::from_utf8(unstarted_out.stdout).expect("utf8 stdout");
+    assert!(unstarted_stdout.contains("Post-Run Briefing"));
+    assert!(
+        !store.run_dir().join("meta.json").exists(),
+        "briefing on unstarted repo must not create meta.json"
+    );
+    assert!(
+        !store.run_dir().join("briefing.md").exists(),
+        "briefing on unstarted repo must not write briefing.md without meta.json"
+    );
+
+    // 2. Active run (meta.json exists): save_briefing and CLI `nightwatch briefing` persist
+    // `briefing.md` atomically under flock without leaving `.tmp` artifacts.
+    store.start_or_resume(None, Some("#7")).expect("start run");
+    assert!(store.run_dir().join("meta.json").exists());
+
+    let saved_path = store
+        .save_briefing("# Initial Run Briefing\n")
+        .expect("save_briefing on active run")
+        .expect("expected Some(path) when active run exists");
+    assert_eq!(saved_path, store.run_dir().join("briefing.md"));
+    assert_eq!(
+        fs::read_to_string(&saved_path).expect("read saved briefing"),
+        "# Initial Run Briefing\n"
+    );
+    assert!(!store.run_dir().join("briefing.md.tmp").exists());
+
+    let active_out = Command::new(bin)
+        .args(["--repo", repo_dir.to_str().unwrap(), "briefing"])
+        .output()
+        .expect("run nightwatch briefing on active run");
+    assert!(active_out.status.success());
+    let active_stdout = String::from_utf8(active_out.stdout).expect("utf8 stdout");
+    assert_eq!(
+        fs::read_to_string(store.run_dir().join("briefing.md")).expect("read CLI briefing"),
+        active_stdout
+    );
+    assert!(!store.run_dir().join("briefing.md.tmp").exists());
+
+    // Closing and starting a new run archives the previous briefing.md cleanly.
+    store.close_active().expect("close active run");
+    store
+        .start_or_resume(None, Some("#8"))
+        .expect("start next run");
+    assert!(!store.run_dir().join("briefing.md").exists());
+}

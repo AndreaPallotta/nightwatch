@@ -170,6 +170,21 @@ impl RunStore {
         self.append_record(&LedgerRecord::Dispute(entry.clone()))
     }
 
+    /// Persists `briefing.md` inside the run directory atomically under exclusive `flock`.
+    ///
+    /// Skips writing and returns `Ok(None)` if no run (`meta.json`) exists yet.
+    pub fn save_briefing(&self, markdown: &str) -> Result<Option<PathBuf>> {
+        self.with_lock(|| {
+            if self.read_meta_locked()?.is_none() {
+                return Ok(None);
+            }
+            let briefing_path = self.run_dir.join("briefing.md");
+            let tmp_path = self.run_dir.join("briefing.md.tmp");
+            write_atomic_bytes_locked(&tmp_path, &briefing_path, markdown.as_bytes())?;
+            Ok(Some(briefing_path))
+        })
+    }
+
     /// Reads and materializes all entries from the run's JSONL ledger under `flock`.
     pub fn load_ledger(&self) -> Result<RunLedger> {
         self.with_lock(|| {
@@ -321,6 +336,10 @@ impl RunStore {
         if self.ledger_path.exists() {
             fs::rename(&self.ledger_path, archive_dir.join("ledger.jsonl"))?;
         }
+        let briefing_path = self.run_dir.join("briefing.md");
+        if briefing_path.exists() {
+            fs::rename(&briefing_path, archive_dir.join("briefing.md"))?;
+        }
         Ok(())
     }
 
@@ -334,21 +353,10 @@ impl RunStore {
     }
 
     fn write_meta_atomic_locked(&self, meta: &RunMeta) -> Result<()> {
-        let serialized = serde_json::to_string_pretty(meta)?;
+        let mut bytes = serde_json::to_vec_pretty(meta)?;
+        bytes.push(b'\n');
         let tmp_path = self.run_dir.join("meta.json.tmp");
-        {
-            let mut tmp = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            tmp.write_all(serialized.as_bytes())?;
-            tmp.write_all(b"\n")?;
-            tmp.flush()?;
-            tmp.sync_all()?;
-        }
-        fs::rename(&tmp_path, &self.meta_path)?;
-        Ok(())
+        write_atomic_bytes_locked(&tmp_path, &self.meta_path, &bytes)
     }
 
     fn with_lock<F, T>(&self, f: F) -> Result<T>
@@ -365,6 +373,21 @@ impl RunStore {
         let _guard = LockGuard(file);
         f()
     }
+}
+
+fn write_atomic_bytes_locked(tmp_path: &Path, target_path: &Path, bytes: &[u8]) -> Result<()> {
+    {
+        let mut tmp = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(tmp_path)?;
+        tmp.write_all(bytes)?;
+        tmp.flush()?;
+        tmp.sync_all()?;
+    }
+    fs::rename(tmp_path, target_path)?;
+    Ok(())
 }
 
 fn sanitize_branch_label(branch: &str) -> String {

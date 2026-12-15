@@ -210,8 +210,7 @@ fn run_cli() -> Result<ExitCode> {
             let store = RunStore::open(&repo)?;
             let briefing = build_briefing(&repo, &store)?;
             let markdown = render_markdown(&briefing, obsidian);
-            fs::create_dir_all(store.run_dir())?;
-            fs::write(store.run_dir().join("briefing.md"), &markdown)?;
+            let _ = store.save_briefing(&markdown)?;
             if let Some(export_path) = export {
                 if let Some(parent) = export_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent)?;
