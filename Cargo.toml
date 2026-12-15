@@ -8,6 +8,8 @@ description = "Autonomous AI coding-agent verification, commit-hygiene, and assu
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"
+globset = "0.4"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

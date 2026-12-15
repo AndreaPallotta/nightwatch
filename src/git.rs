@@ -1,11 +1,51 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+
+use serde::{Deserialize, Serialize};
 
 use crate::model::{short_sha256_hex, NightwatchError, Result};
 
 /// Git's universal empty-tree SHA-1 object ID, used when a repository has no commits yet.
 pub const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// File-level change status reported by a Git diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    TypeChanged,
+}
+
+/// A parsed unified diff hunk for a single changed file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    /// Added lines as `(1-based post-image line number, line text without leading '+')`.
+    pub added_lines: Vec<(usize, String)>,
+    /// Removed lines as `(1-based pre-image line number, line text without leading '-')`.
+    pub removed_lines: Vec<(usize, String)>,
+}
+
+/// Metadata and parsed hunks for one file changed in a Git diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: DiffStatus,
+    pub is_binary: bool,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub hunks: Vec<DiffHunk>,
+}
 
 /// Lightweight handle to a Git repository and its current worktree/branch identity.
 #[derive(Debug, Clone)]
@@ -201,6 +241,142 @@ impl GitRepo {
     pub fn run_git(&self, args: &[&str]) -> Result<Output> {
         run_git(&self.repo_root, args)
     }
+
+    /// Computes structured diff metadata and parsed hunks since `base_sha`.
+    ///
+    /// When `staged_only` is `true`, inspects only staged changes (`git diff --cached`) while still
+    /// validating `base_sha`. When `staged_only` is `false`, diffs `base_sha` against the current
+    /// working tree and also includes untracked, non-ignored files.
+    pub fn diff_since(&self, base_sha: &str, staged_only: bool) -> Result<Vec<DiffFile>> {
+        let resolved_base = self.resolve_base_rev(base_sha)?;
+
+        let meta_out = if staged_only {
+            self.run_git(&[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--cached",
+                "--raw",
+                "--numstat",
+                "-z",
+                "--",
+            ])?
+        } else {
+            self.run_git(&[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--raw",
+                "--numstat",
+                "-z",
+                "--end-of-options",
+                &resolved_base,
+                "--",
+            ])?
+        };
+        if !meta_out.status.success() {
+            let stderr = String::from_utf8_lossy(&meta_out.stderr);
+            return Err(NightwatchError::Git(format!(
+                "git diff --raw --numstat failed: {}",
+                stderr.trim()
+            )));
+        }
+
+        let mut files = parse_raw_and_numstat_z(&meta_out.stdout)?;
+
+        if files.iter().any(|f| !f.is_binary) {
+            let patch_out = if staged_only {
+                self.run_git(&[
+                    "-c",
+                    "core.quotePath=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff",
+                    "--cached",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "-U3",
+                    "-p",
+                    "--",
+                ])?
+            } else {
+                self.run_git(&[
+                    "-c",
+                    "core.quotePath=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "-U3",
+                    "-p",
+                    "--end-of-options",
+                    &resolved_base,
+                    "--",
+                ])?
+            };
+            if !patch_out.status.success() {
+                let stderr = String::from_utf8_lossy(&patch_out.stderr);
+                return Err(NightwatchError::Git(format!(
+                    "git diff -U3 failed: {}",
+                    stderr.trim()
+                )));
+            }
+            let patch_text = String::from_utf8_lossy(&patch_out.stdout);
+            attach_patch_hunks(&mut files, &patch_text);
+        }
+
+        if !staged_only {
+            let mut seen_paths: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+            let untracked = self.collect_untracked_files(&mut seen_paths)?;
+            files.extend(untracked);
+        }
+
+        files.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.old_path.cmp(&b.old_path))
+        });
+        Ok(files)
+    }
+
+    fn collect_untracked_files(&self, seen_paths: &mut HashSet<String>) -> Result<Vec<DiffFile>> {
+        let out = self.run_git(&[
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(NightwatchError::Git(format!(
+                "git ls-files --others failed: {}",
+                stderr.trim()
+            )));
+        }
+
+        let mut added = Vec::new();
+        for raw_path in out.stdout.split(|&b| b == 0) {
+            if raw_path.is_empty() {
+                continue;
+            }
+            let rel_path = String::from_utf8_lossy(raw_path).into_owned();
+            if !seen_paths.insert(rel_path.clone()) {
+                continue;
+            }
+            if let Some(diff_file) = read_untracked_diff_file(&self.repo_root, raw_path, rel_path)?
+            {
+                added.push(diff_file);
+            }
+        }
+        Ok(added)
+    }
 }
 
 fn run_git(repo_dir: &Path, args: &[&str]) -> Result<Output> {
@@ -264,4 +440,417 @@ fn to_git_rel_path(rel_path: &Path) -> Result<String> {
         return Err(NightwatchError::Git("empty relative path".into()));
     }
     Ok(segments.join("/"))
+}
+
+fn parse_raw_and_numstat_z(bytes: &[u8]) -> Result<Vec<DiffFile>> {
+    let tokens: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut files = Vec::new();
+    let mut by_key: HashMap<(Option<String>, String), usize> = HashMap::new();
+    let mut by_path: HashMap<String, usize> = HashMap::new();
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        if tok.starts_with(b":") {
+            let header = String::from_utf8_lossy(tok);
+            let status_str = header.split_whitespace().last().unwrap_or("M");
+            let status = parse_diff_status(status_str);
+            let is_rename_or_copy = matches!(status, DiffStatus::Renamed | DiffStatus::Copied);
+
+            if is_rename_or_copy {
+                let old_bytes = tokens.get(i + 1).ok_or_else(|| {
+                    NightwatchError::Git("malformed git diff --raw -z rename record".into())
+                })?;
+                let new_bytes = tokens.get(i + 2).ok_or_else(|| {
+                    NightwatchError::Git("malformed git diff --raw -z rename record".into())
+                })?;
+                let old_path = String::from_utf8_lossy(old_bytes).into_owned();
+                let new_path = String::from_utf8_lossy(new_bytes).into_owned();
+                let idx = files.len();
+                by_key.insert((Some(old_path.clone()), new_path.clone()), idx);
+                by_path.insert(new_path.clone(), idx);
+                files.push(DiffFile {
+                    path: new_path,
+                    old_path: Some(old_path),
+                    status,
+                    is_binary: false,
+                    added_lines: 0,
+                    removed_lines: 0,
+                    hunks: Vec::new(),
+                });
+                i += 3;
+            } else {
+                let path_bytes = tokens.get(i + 1).ok_or_else(|| {
+                    NightwatchError::Git("malformed git diff --raw -z record".into())
+                })?;
+                let path = String::from_utf8_lossy(path_bytes).into_owned();
+                let idx = files.len();
+                by_key.insert((None, path.clone()), idx);
+                by_path.insert(path.clone(), idx);
+                files.push(DiffFile {
+                    path,
+                    old_path: None,
+                    status,
+                    is_binary: false,
+                    added_lines: 0,
+                    removed_lines: 0,
+                    hunks: Vec::new(),
+                });
+                i += 2;
+            }
+        } else {
+            let mut parts = tok.splitn(3, |&b| b == b'\t');
+            let added_b = parts.next().unwrap_or_default();
+            let deleted_b = parts.next().unwrap_or_default();
+            let rest_path = parts.next().unwrap_or_default();
+
+            let is_binary = added_b == b"-" && deleted_b == b"-";
+            let added = if is_binary {
+                0
+            } else {
+                parse_numstat_count(added_b)
+            };
+            let removed = if is_binary {
+                0
+            } else {
+                parse_numstat_count(deleted_b)
+            };
+
+            let target_idx = if rest_path.is_empty() {
+                let old_bytes = tokens.get(i + 1).copied().unwrap_or_default();
+                let new_bytes = tokens.get(i + 2).copied().unwrap_or_default();
+                let old_path = String::from_utf8_lossy(old_bytes).into_owned();
+                let new_path = String::from_utf8_lossy(new_bytes).into_owned();
+                i += 3;
+                by_key
+                    .get(&(Some(old_path), new_path.clone()))
+                    .copied()
+                    .or_else(|| by_path.get(&new_path).copied())
+            } else {
+                let path = String::from_utf8_lossy(rest_path).into_owned();
+                i += 1;
+                by_key
+                    .get(&(None, path.clone()))
+                    .copied()
+                    .or_else(|| by_path.get(&path).copied())
+            };
+
+            if let Some(idx) = target_idx {
+                files[idx].is_binary = is_binary;
+                files[idx].added_lines = added;
+                files[idx].removed_lines = removed;
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+fn parse_diff_status(raw: &str) -> DiffStatus {
+    match raw.chars().next() {
+        Some('A') => DiffStatus::Added,
+        Some('D') => DiffStatus::Deleted,
+        Some('R') => DiffStatus::Renamed,
+        Some('C') => DiffStatus::Copied,
+        Some('T') => DiffStatus::TypeChanged,
+        _ => DiffStatus::Modified,
+    }
+}
+
+fn parse_numstat_count(bytes: &[u8]) -> usize {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn attach_patch_hunks(files: &mut [DiffFile], patch_text: &str) {
+    let mut header_map: HashMap<String, usize> = HashMap::with_capacity(files.len());
+    let mut path_map: HashMap<String, usize> = HashMap::with_capacity(files.len());
+    for (idx, file) in files.iter().enumerate() {
+        let a_path = file.old_path.as_deref().unwrap_or(&file.path);
+        header_map.insert(format!("diff --git a/{a_path} b/{}", file.path), idx);
+        path_map.insert(file.path.clone(), idx);
+    }
+
+    let mut current_idx: Option<usize> = None;
+    let mut active_hunk: Option<(DiffHunk, usize, usize, usize, usize)> = None;
+
+    for line in patch_text.lines() {
+        if let Some((hunk, old_line, new_line, rem_old, rem_new)) = active_hunk.as_mut() {
+            if *rem_old == 0 && *rem_new == 0 && !line.starts_with('\\') {
+                if let Some(idx) = current_idx {
+                    files[idx].hunks.push(active_hunk.take().unwrap().0);
+                } else {
+                    active_hunk = None;
+                }
+            } else {
+                match line.as_bytes().first().copied() {
+                    Some(b'+') => {
+                        hunk.added_lines.push((*new_line, line[1..].to_string()));
+                        *new_line += 1;
+                        *rem_new = rem_new.saturating_sub(1);
+                    }
+                    Some(b'-') => {
+                        hunk.removed_lines.push((*old_line, line[1..].to_string()));
+                        *old_line += 1;
+                        *rem_old = rem_old.saturating_sub(1);
+                    }
+                    Some(b' ') => {
+                        *old_line += 1;
+                        *new_line += 1;
+                        *rem_old = rem_old.saturating_sub(1);
+                        *rem_new = rem_new.saturating_sub(1);
+                    }
+                    None if *rem_old > 0 && *rem_new > 0 => {
+                        *old_line += 1;
+                        *new_line += 1;
+                        *rem_old -= 1;
+                        *rem_new -= 1;
+                    }
+                    Some(b'\\') => {}
+                    _ => {
+                        if let Some(idx) = current_idx {
+                            files[idx].hunks.push(active_hunk.take().unwrap().0);
+                        } else {
+                            active_hunk = None;
+                        }
+                    }
+                }
+                if active_hunk.is_some() {
+                    continue;
+                }
+            }
+        }
+
+        if line.starts_with("diff --git ") {
+            current_idx = header_map.get(line).copied();
+            continue;
+        }
+
+        if current_idx.is_none() {
+            if let Some(rest) = line
+                .strip_prefix("rename to ")
+                .or_else(|| line.strip_prefix("copy to "))
+            {
+                let unquoted = unescape_git_path(rest);
+                current_idx = path_map.get(&unquoted).copied();
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("+++ b/") {
+                let trimmed = rest.strip_suffix('\t').unwrap_or(rest);
+                let unquoted = unescape_git_path(trimmed);
+                current_idx = path_map.get(&unquoted).copied();
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("--- a/") {
+                let trimmed = rest.strip_suffix('\t').unwrap_or(rest);
+                let unquoted = unescape_git_path(trimmed);
+                current_idx = path_map.get(&unquoted).copied();
+                continue;
+            }
+        }
+
+        if let Some(idx) = current_idx {
+            if files[idx].is_binary {
+                continue;
+            }
+            if line.starts_with("@@ ") {
+                if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header(line)
+                {
+                    let hunk = DiffHunk {
+                        old_start,
+                        old_count,
+                        new_start,
+                        new_count,
+                        added_lines: Vec::new(),
+                        removed_lines: Vec::new(),
+                    };
+                    active_hunk = Some((hunk, old_start, new_start, old_count, new_count));
+                }
+            }
+        }
+    }
+
+    if let (Some(idx), Some((hunk, _, _, _, _))) = (current_idx, active_hunk) {
+        files[idx].hunks.push(hunk);
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (range_part, _) = rest.split_once(" @@")?;
+    let (old_spec, new_spec) = range_part.split_once(" +")?;
+    let (old_start, old_count) = parse_hunk_range(old_spec)?;
+    let (new_start, new_count) = parse_hunk_range(new_spec)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+fn parse_hunk_range(spec: &str) -> Option<(usize, usize)> {
+    match spec.split_once(',') {
+        Some((start_s, count_s)) => Some((
+            start_s.parse::<usize>().ok()?,
+            count_s.parse::<usize>().ok()?,
+        )),
+        None => Some((spec.parse::<usize>().ok()?, 1)),
+    }
+}
+
+fn unescape_git_path(raw: &str) -> String {
+    if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
+        return raw.to_string();
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                c if (b'0'..=b'7').contains(&c) && i + 3 < bytes.len() => {
+                    if let Ok(oct_str) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
+                        if let Ok(val) = u8::from_str_radix(oct_str, 8) {
+                            out.push(val);
+                            i += 4;
+                            continue;
+                        }
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(unix)]
+fn bytes_to_rel_path(raw: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_rel_path(raw: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+}
+
+fn read_untracked_diff_file(
+    repo_root: &Path,
+    raw_rel_path: &[u8],
+    rel_path: String,
+) -> Result<Option<DiffFile>> {
+    let full_path = repo_root.join(bytes_to_rel_path(raw_rel_path));
+    let meta = match fs::symlink_metadata(&full_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+
+    if meta.is_dir() {
+        return Ok(None);
+    }
+
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(&full_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let hunks = if target.is_empty() {
+            Vec::new()
+        } else {
+            vec![DiffHunk {
+                old_start: 0,
+                old_count: 0,
+                new_start: 1,
+                new_count: 1,
+                added_lines: vec![(1, target)],
+                removed_lines: Vec::new(),
+            }]
+        };
+        let added_lines = usize::from(!hunks.is_empty());
+        return Ok(Some(DiffFile {
+            path: rel_path,
+            old_path: None,
+            status: DiffStatus::Added,
+            is_binary: false,
+            added_lines,
+            removed_lines: 0,
+            hunks,
+        }));
+    }
+
+    let bytes = fs::read(&full_path)?;
+    if bytes.iter().take(8000).any(|&b| b == 0) {
+        return Ok(Some(DiffFile {
+            path: rel_path,
+            old_path: None,
+            status: DiffStatus::Added,
+            is_binary: true,
+            added_lines: 0,
+            removed_lines: 0,
+            hunks: Vec::new(),
+        }));
+    }
+
+    let text = String::from_utf8_lossy(&bytes);
+    let added: Vec<(usize, String)> = text
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line.to_string()))
+        .collect();
+    let count = added.len();
+    let hunks = if count == 0 {
+        Vec::new()
+    } else {
+        vec![DiffHunk {
+            old_start: 0,
+            old_count: 0,
+            new_start: 1,
+            new_count: count,
+            added_lines: added,
+            removed_lines: Vec::new(),
+        }]
+    };
+
+    Ok(Some(DiffFile {
+        path: rel_path,
+        old_path: None,
+        status: DiffStatus::Added,
+        is_binary: false,
+        added_lines: count,
+        removed_lines: 0,
+        hunks,
+    }))
 }
