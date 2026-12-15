@@ -1,0 +1,745 @@
+use std::io::{BufRead, Write};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::analyzer::run_scan_since;
+use crate::config::InvariantsConfig;
+use crate::git::GitRepo;
+use crate::model::{AssumptionEntry, DisputeEntry, Finding, QuestionEntry, Result};
+use crate::run_store::RunStore;
+
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Serves newline-delimited JSON-RPC 2.0 MCP requests over `reader` and `writer`.
+///
+/// Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`
+/// for Nightwatch's 5 agent-governance tools (`nightwatch_list_invariants`,
+/// `nightwatch_log_assumption`, `nightwatch_flag_question`, `nightwatch_check_invariants`,
+/// and `nightwatch_dispute_finding`).
+pub fn serve_stdio(repo: &GitRepo, mut reader: impl BufRead, mut writer: impl Write) -> Result<()> {
+    let store = RunStore::open(repo)?;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let bytes_read = reader.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if let Some(response) = handle_jsonrpc_line(repo, &store, trimmed) {
+            serde_json::to_writer(&mut writer, &response)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_jsonrpc_line(repo: &GitRepo, store: &RunStore, raw_line: &str) -> Option<Value> {
+    let msg: Value = match serde_json::from_str(raw_line) {
+        Ok(val) => val,
+        Err(err) => {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32700,
+                format!("Parse error: {err}"),
+            ));
+        }
+    };
+
+    let Some(obj) = msg.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected JSON object",
+        ));
+    };
+
+    let id = obj.get("id").cloned();
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return id
+            .map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request: jsonrpc must be '2.0'"));
+    }
+
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return id.map(|req_id| {
+            jsonrpc_error(req_id, -32600, "Invalid Request: missing string 'method'")
+        });
+    };
+
+    // JSON-RPC 2.0 notifications omit `id` and MUST NOT receive a response.
+    let req_id = id?;
+
+    match method {
+        "initialize" => Some(jsonrpc_ok(
+            req_id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "nightwatch",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        )),
+        "ping" => Some(jsonrpc_ok(req_id, json!({}))),
+        "tools/list" => Some(jsonrpc_ok(req_id, json!({ "tools": tool_definitions() }))),
+        "tools/call" => Some(handle_tools_call(repo, store, req_id, obj.get("params"))),
+        other => Some(jsonrpc_error(
+            req_id,
+            -32601,
+            format!("Method not found: {other}"),
+        )),
+    }
+}
+
+fn handle_tools_call(
+    repo: &GitRepo,
+    store: &RunStore,
+    req_id: Value,
+    params: Option<&Value>,
+) -> Value {
+    let Some(params_obj) = params.and_then(Value::as_object) else {
+        return jsonrpc_error(req_id, -32602, "Invalid params: expected object");
+    };
+
+    let Some(tool_name) = params_obj.get("name").and_then(Value::as_str) else {
+        return jsonrpc_error(req_id, -32602, "Invalid params: missing tool 'name'");
+    };
+
+    let arguments = match params_obj.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(val) if val.is_object() => val.clone(),
+        Some(_) => {
+            return jsonrpc_error(
+                req_id,
+                -32602,
+                "Invalid params: 'arguments' must be an object",
+            );
+        }
+    };
+
+    match tool_name {
+        "nightwatch_list_invariants" => call_list_invariants(repo, store, req_id),
+        "nightwatch_log_assumption" => call_log_assumption(store, req_id, arguments),
+        "nightwatch_flag_question" => call_flag_question(store, req_id, arguments),
+        "nightwatch_check_invariants" => call_check_invariants(repo, store, req_id, arguments),
+        "nightwatch_dispute_finding" => call_dispute_finding(repo, store, req_id, arguments),
+        other => jsonrpc_error(req_id, -32602, format!("Unknown tool: {other}")),
+    }
+}
+
+fn call_list_invariants(repo: &GitRepo, store: &RunStore, req_id: Value) -> Value {
+    let active_run = match store.active_meta() {
+        Ok(meta) => meta.filter(|m| m.closed_at.is_none()),
+        Err(err) => return tool_error(req_id, format!("Failed to read active run: {err}")),
+    };
+
+    let base_sha = match &active_run {
+        Some(meta) => meta.base_sha.clone(),
+        None => match repo.head_or_empty_tree_sha() {
+            Ok(sha) => sha,
+            Err(err) => return tool_error(req_id, format!("Failed to resolve base SHA: {err}")),
+        },
+    };
+
+    let config = match InvariantsConfig::load_from_rev(repo, &base_sha) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return tool_error(
+                req_id,
+                format!("Failed to load invariants from '{base_sha}': {err}"),
+            );
+        }
+    };
+
+    let run_info = active_run.map(|meta| {
+        json!({
+            "run_id": meta.run_id,
+            "branch": meta.branch,
+            "issue": meta.issue,
+            "base_sha": meta.base_sha,
+        })
+    });
+
+    let payload = json!({
+        "base_sha": base_sha,
+        "run": run_info,
+        "commit": config.commit,
+        "tracker": config.tracker,
+        "scope": config.scope,
+        "rules": config.rules,
+        "decisions": config.decisions,
+        "allowlist": config.allowlist,
+        "hard_rules": [
+            {
+                "rule_id": "invariant-tamper",
+                "severity": "critical",
+                "description": "Blocks modifications to .nightwatch/invariants.toml; rules are always loaded from base_sha"
+            },
+            {
+                "rule_id": "protected-path",
+                "severity": "high",
+                "description": "Blocks changes matching [scope].protected_paths"
+            },
+            {
+                "rule_id": "deleted-test-file",
+                "severity": "high",
+                "description": "Blocks deleting test or spec files"
+            },
+            {
+                "rule_id": "secret-literal",
+                "severity": "critical",
+                "description": "Blocks hardcoded secret or private-key literals in added lines"
+            },
+            {
+                "rule_id": "commit-too-large",
+                "severity": "high",
+                "description": "Blocks commits exceeding [commit].max_changed_lines or max_changed_files"
+            },
+            {
+                "rule_id": "commit-missing-issue",
+                "severity": "high",
+                "description": "Blocks commit messages missing a valid [tracker] issue/task reference"
+            },
+            {
+                "rule_id": "commit-issue-mismatch",
+                "severity": "high",
+                "description": "Blocks commit messages referencing a different issue than the run's bound issue"
+            },
+            {
+                "rule_id": "sensitive-unsanitized-sink",
+                "severity": "critical",
+                "description": "Blocks sensitive identifiers flowing to persistence/logging sinks without sanitization"
+            },
+            {
+                "rule_id": "skipped-test",
+                "severity": "high",
+                "description": "Blocks newly skipped or ignored tests"
+            },
+            {
+                "rule_id": "assertion-count-drop",
+                "severity": "high",
+                "description": "Blocks net drops in test assertion counts"
+            }
+        ]
+    });
+
+    tool_ok(req_id, &payload)
+}
+
+#[derive(Debug, Deserialize)]
+struct LogAssumptionArgs {
+    category: String,
+    summary: String,
+    #[serde(default)]
+    files_and_lines: Vec<String>,
+    default_chosen: String,
+    risk: String,
+}
+
+fn call_log_assumption(store: &RunStore, req_id: Value, arguments: Value) -> Value {
+    let args: LogAssumptionArgs = match serde_json::from_value(arguments) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return jsonrpc_error(
+                req_id,
+                -32602,
+                format!("Invalid arguments for nightwatch_log_assumption: {err}"),
+            );
+        }
+    };
+
+    if args.category.trim().is_empty()
+        || args.summary.trim().is_empty()
+        || args.default_chosen.trim().is_empty()
+        || args.risk.trim().is_empty()
+    {
+        return tool_error(
+            req_id,
+            "Fields 'category', 'summary', 'default_chosen', and 'risk' must be non-empty",
+        );
+    }
+
+    let entry = AssumptionEntry::new(
+        args.category.trim(),
+        args.summary.trim(),
+        args.files_and_lines,
+        args.default_chosen.trim(),
+        args.risk.trim(),
+    );
+    if let Err(err) = store.append_assumption(&entry) {
+        return tool_error(req_id, format!("Failed to persist assumption: {err}"));
+    }
+
+    tool_ok(req_id, &json!({ "logged": true, "entry": entry }))
+}
+
+#[derive(Debug, Deserialize)]
+struct FlagQuestionArgs {
+    question: String,
+    default_chosen: String,
+    #[serde(default)]
+    alternatives: Vec<String>,
+    #[serde(default)]
+    files_and_lines: Vec<String>,
+    risk: String,
+}
+
+fn call_flag_question(store: &RunStore, req_id: Value, arguments: Value) -> Value {
+    let args: FlagQuestionArgs = match serde_json::from_value(arguments) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return jsonrpc_error(
+                req_id,
+                -32602,
+                format!("Invalid arguments for nightwatch_flag_question: {err}"),
+            );
+        }
+    };
+
+    if args.question.trim().is_empty()
+        || args.default_chosen.trim().is_empty()
+        || args.risk.trim().is_empty()
+    {
+        return tool_error(
+            req_id,
+            "Fields 'question', 'default_chosen', and 'risk' must be non-empty",
+        );
+    }
+
+    let entry = QuestionEntry::new(
+        args.question.trim(),
+        args.default_chosen.trim(),
+        args.alternatives,
+        args.files_and_lines,
+        args.risk.trim(),
+    );
+    if let Err(err) = store.append_question(&entry) {
+        return tool_error(req_id, format!("Failed to persist open question: {err}"));
+    }
+
+    tool_ok(req_id, &json!({ "flagged": true, "entry": entry }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CheckInvariantsArgs {
+    #[serde(default)]
+    since_ref: Option<String>,
+    #[serde(default)]
+    staged_only: bool,
+}
+
+fn call_check_invariants(
+    repo: &GitRepo,
+    store: &RunStore,
+    req_id: Value,
+    arguments: Value,
+) -> Value {
+    let args: CheckInvariantsArgs = match serde_json::from_value(arguments) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return jsonrpc_error(
+                req_id,
+                -32602,
+                format!("Invalid arguments for nightwatch_check_invariants: {err}"),
+            );
+        }
+    };
+
+    let since_ref = args
+        .since_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let report = match run_scan_since(repo, store, since_ref, args.staged_only) {
+        Ok(rep) => rep,
+        Err(err) => return tool_error(req_id, format!("Scan failed: {err}")),
+    };
+
+    let payload = json!({
+        "base_sha": report.base_sha,
+        "staged_only": args.staged_only,
+        "blocked": report.blocked,
+        "finding_count": report.findings.len(),
+        "findings": report.findings,
+        "disputed_suppressions": report.disputed_suppressions,
+    });
+    tool_ok(req_id, &payload)
+}
+
+#[derive(Debug, Deserialize)]
+struct DisputeFindingArgs {
+    #[serde(default)]
+    finding_id: Option<String>,
+    #[serde(default)]
+    rule_id: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    reason: String,
+    #[serde(default)]
+    staged_only: Option<bool>,
+    #[serde(default)]
+    since_ref: Option<String>,
+}
+
+struct ResolvedDisputeTarget {
+    finding_id: String,
+    rule_id: String,
+    file: String,
+    symbol: Option<String>,
+}
+
+fn call_dispute_finding(
+    repo: &GitRepo,
+    store: &RunStore,
+    req_id: Value,
+    arguments: Value,
+) -> Value {
+    let args: DisputeFindingArgs = match serde_json::from_value(arguments) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return jsonrpc_error(
+                req_id,
+                -32602,
+                format!("Invalid arguments for nightwatch_dispute_finding: {err}"),
+            );
+        }
+    };
+
+    let reason = args.reason.trim();
+    if reason.is_empty() {
+        return tool_error(req_id, "Dispute 'reason' must be non-empty");
+    }
+
+    let finding_id = args
+        .finding_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rule_id = args
+        .rule_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let file = args
+        .file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let since_ref = args
+        .since_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let target = match (rule_id, file, finding_id) {
+        (Some(rule), Some(path), provided_id) => {
+            let expected_id = Finding::make_id(rule, path, args.symbol.as_deref());
+            if let Some(fid) = provided_id {
+                if fid != expected_id {
+                    return tool_error(
+                        req_id,
+                        format!(
+                            "finding_id '{fid}' does not match ({rule}, {path}, {:?}) (expected '{expected_id}')",
+                            args.symbol
+                        ),
+                    );
+                }
+            }
+            ResolvedDisputeTarget {
+                finding_id: expected_id,
+                rule_id: rule.to_string(),
+                file: path.to_string(),
+                symbol: args.symbol,
+            }
+        }
+        (None, None, Some(fid)) => {
+            match resolve_finding_target(repo, store, since_ref, args.staged_only, fid) {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => {
+                    return tool_error(
+                        req_id,
+                        format!(
+                            "Finding '{fid}' was not found in the current working-tree or staged scan; run nightwatch_check_invariants or pass exact (rule_id, file, symbol)"
+                        ),
+                    );
+                }
+                Err(err) => {
+                    return tool_error(req_id, format!("Failed to resolve finding '{fid}': {err}"));
+                }
+            }
+        }
+        _ => {
+            return jsonrpc_error(
+                req_id,
+                -32602,
+                "Invalid params: provide either 'finding_id' or both 'rule_id' and 'file'",
+            );
+        }
+    };
+
+    let entry = DisputeEntry::new(
+        target.finding_id,
+        target.rule_id,
+        target.file,
+        target.symbol,
+        reason,
+    );
+    if let Err(err) = store.append_dispute(&entry) {
+        return tool_error(req_id, format!("Failed to persist dispute: {err}"));
+    }
+
+    tool_ok(req_id, &json!({ "disputed": true, "entry": entry }))
+}
+
+fn resolve_finding_target(
+    repo: &GitRepo,
+    store: &RunStore,
+    since_ref: Option<&str>,
+    staged_only: Option<bool>,
+    finding_id: &str,
+) -> Result<Option<ResolvedDisputeTarget>> {
+    let find_in_scan = |staged: bool| -> Result<Option<ResolvedDisputeTarget>> {
+        let report = run_scan_since(repo, store, since_ref, staged)?;
+        Ok(report
+            .findings
+            .into_iter()
+            .find(|f| f.id == finding_id)
+            .map(|f| ResolvedDisputeTarget {
+                finding_id: f.id,
+                rule_id: f.rule_id,
+                file: f.file,
+                symbol: f.symbol,
+            }))
+    };
+
+    match staged_only {
+        Some(staged) => {
+            if let Some(found) = find_in_scan(staged)? {
+                return Ok(Some(found));
+            }
+        }
+        None => {
+            if let Some(found) = find_in_scan(false)? {
+                return Ok(Some(found));
+            }
+            if let Some(found) = find_in_scan(true)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+
+    // If the finding was already disputed earlier in the active run, resolve from the ledger.
+    let active_run = store.active_meta()?.is_some_and(|m| m.closed_at.is_none());
+    if active_run {
+        if let Some(existing) = store
+            .load_ledger()?
+            .disputes
+            .into_iter()
+            .rev()
+            .find(|d| d.finding_id == finding_id)
+        {
+            return Ok(Some(ResolvedDisputeTarget {
+                finding_id: existing.finding_id,
+                rule_id: existing.rule_id,
+                file: existing.file,
+                symbol: existing.symbol,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "nightwatch_list_invariants",
+            "description": "Returns locked human advisory decisions, commit-hygiene caps, tracker rules, protected paths, allowlists, and hard rules loaded from base_sha.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }),
+        json!({
+            "name": "nightwatch_log_assumption",
+            "description": "Logs an implementation assumption or chosen fallback in the external run ledger for human post-run review (non-blocking).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Domain category (e.g. 'auth', 'security', 'config', 'api', 'data_model', 'other')"
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise summary of the assumption"
+                    },
+                    "files_and_lines": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Affected file:line locations (e.g. ['src/auth.ts:14'])"
+                    },
+                    "default_chosen": {
+                        "type": "string",
+                        "description": "Concrete default or fallback chosen"
+                    },
+                    "risk": {
+                        "type": "string",
+                        "description": "Risk level or brief impact explanation"
+                    }
+                },
+                "required": ["category", "summary", "files_and_lines", "default_chosen", "risk"]
+            }
+        }),
+        json!({
+            "name": "nightwatch_flag_question",
+            "description": "Flags an explicit open design or security question in the external run ledger while continuing non-blocking work.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Question requiring post-run human confirmation"
+                    },
+                    "default_chosen": {
+                        "type": "string",
+                        "description": "Interim behavior implemented pending review"
+                    },
+                    "alternatives": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Alternative options considered"
+                    },
+                    "files_and_lines": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Affected file:line locations"
+                    },
+                    "risk": {
+                        "type": "string",
+                        "description": "Risk level or impact if interim choice is wrong"
+                    }
+                },
+                "required": ["question", "default_chosen", "files_and_lines", "risk"]
+            }
+        }),
+        json!({
+            "name": "nightwatch_check_invariants",
+            "description": "Runs deterministic baseline, commit-size, and language-adapter invariant checks against working-tree or staged changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_ref": {
+                        "type": "string",
+                        "description": "Optional Git revision or SHA to diff against (defaults to active run base_sha)"
+                    },
+                    "staged_only": {
+                        "type": "boolean",
+                        "description": "When true, scans only staged changes in the Git index (matching pre-commit)"
+                    }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "nightwatch_dispute_finding",
+            "description": "Escape hatch for suspected false positives: unblocks ONLY the exact (rule_id, file, symbol) finding and pins the dispute to the top of the post-run briefing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "finding_id": {
+                        "type": "string",
+                        "description": "Finding ID (e.g. 'nw-0123456789ab') from nightwatch_check_invariants or pre-commit output"
+                    },
+                    "rule_id": {
+                        "type": "string",
+                        "description": "Exact rule_id when disputing by explicit triple"
+                    },
+                    "file": {
+                        "type": "string",
+                        "description": "Exact repository-relative file path when disputing by explicit triple"
+                    },
+                    "symbol": {
+                        "type": ["string", "null"],
+                        "description": "Exact symbol name (or null if file-level) when disputing by explicit triple"
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Justification for why this specific finding is a false positive or acceptable risk"
+                    },
+                    "staged_only": {
+                        "type": "boolean",
+                        "description": "Optional: restrict finding_id lookup to staged changes when true or working tree when false"
+                    },
+                    "since_ref": {
+                        "type": "string",
+                        "description": "Optional Git revision to resolve finding_id against"
+                    }
+                },
+                "required": ["reason"]
+            }
+        }),
+    ]
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        }
+    })
+}
+
+fn tool_ok(id: Value, payload: &Value) -> Value {
+    let text = serde_json::to_string_pretty(payload).unwrap_or_else(|_| payload.to_string());
+    jsonrpc_ok(
+        id,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": text,
+            }],
+            "isError": false,
+        }),
+    )
+}
+
+fn tool_error(id: Value, message: impl Into<String>) -> Value {
+    jsonrpc_ok(
+        id,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": message.into(),
+            }],
+            "isError": true,
+        }),
+    )
+}
