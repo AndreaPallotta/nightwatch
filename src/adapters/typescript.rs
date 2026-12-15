@@ -547,20 +547,59 @@ fn summarize_local_helpers(functions: &[FunctionInfo<'_>], source: &str) -> Loca
     summary
 }
 
+fn update_crypto_builders(
+    target_vars: &[String],
+    rhs: Node<'_>,
+    source: &str,
+    crypto_builders: &mut HashSet<String>,
+) {
+    let is_builder = is_crypto_builder_expr(rhs, source);
+    for var in target_vars {
+        if is_builder {
+            crypto_builders.insert(var.clone());
+        } else {
+            crypto_builders.remove(var);
+        }
+    }
+}
+
 fn function_body_is_sanitizer(body: Node<'_>, source: &str, summary: &LocalHelperSummary) -> bool {
     let mut has_sanitizer_call = false;
     let mut has_direct_sink = false;
-    let empty_builders = HashSet::new();
+    let mut crypto_builders = HashSet::new();
     walk_cursor(body, |n| {
         if is_function_kind(n.kind()) {
             return false;
         }
-        if n.kind() == "call_expression" {
-            if is_sanitizer_call(n, source, &summary.sanitizers, &summary.all_local_names) {
-                has_sanitizer_call = true;
-            } else if direct_sink_kind(n, source, &empty_builders).is_some() {
-                has_direct_sink = true;
+        match n.kind() {
+            "variable_declarator" => {
+                if let (Some(name_node), Some(val)) = (
+                    n.child_by_field_name("name"),
+                    n.child_by_field_name("value"),
+                ) {
+                    let mut target_vars = Vec::new();
+                    collect_pattern_identifiers(name_node, source, &mut target_vars);
+                    update_crypto_builders(&target_vars, val, source, &mut crypto_builders);
+                }
             }
+            "assignment_expression" => {
+                if let (Some(left), Some(right)) = (
+                    n.child_by_field_name("left"),
+                    n.child_by_field_name("right"),
+                ) {
+                    let mut target_vars = Vec::new();
+                    collect_pattern_identifiers(left, source, &mut target_vars);
+                    update_crypto_builders(&target_vars, right, source, &mut crypto_builders);
+                }
+            }
+            "call_expression" => {
+                if is_sanitizer_call(n, source, &summary.sanitizers, &summary.all_local_names) {
+                    has_sanitizer_call = true;
+                } else if direct_sink_kind(n, source, &crypto_builders).is_some() {
+                    has_direct_sink = true;
+                }
+            }
+            _ => {}
         }
         true
     });
@@ -893,6 +932,16 @@ struct FlowState {
     crypto_builders: HashSet<String>,
 }
 
+impl FlowState {
+    fn join(&mut self, other: &Self) {
+        self.tainted.extend(other.tainted.iter().cloned());
+        self.sanitized
+            .retain(|var| other.sanitized.contains(var) && !self.tainted.contains(var));
+        self.crypto_builders
+            .retain(|var| other.crypto_builders.contains(var));
+    }
+}
+
 fn expr_contains_sanitizer(expr: Node<'_>, source: &str, summary: &LocalHelperSummary) -> bool {
     let mut found = false;
     walk_cursor(expr, |n| {
@@ -1118,7 +1167,9 @@ fn emit_sink_finding(
 
 enum StmtWork<'a> {
     Node(Node<'a>),
-    Restore(FlowState),
+    CaptureThenAndRestore(FlowState),
+    JoinWithCaptured,
+    JoinWithPre(FlowState),
 }
 
 fn walk_statements_for_sinks<'a>(
@@ -1130,11 +1181,23 @@ fn walk_statements_for_sinks<'a>(
     on_sink_hit: &mut impl FnMut(Node<'a>, String),
 ) {
     let mut work: Vec<StmtWork<'a>> = vec![StmtWork::Node(root_node)];
+    let mut captured_then: Vec<FlowState> = Vec::new();
 
     while let Some(item) = work.pop() {
         let node = match item {
-            StmtWork::Restore(prev_state) => {
-                *state = prev_state;
+            StmtWork::CaptureThenAndRestore(pre_state) => {
+                captured_then.push(state.clone());
+                *state = pre_state;
+                continue;
+            }
+            StmtWork::JoinWithCaptured => {
+                if let Some(then_state) = captured_then.pop() {
+                    state.join(&then_state);
+                }
+                continue;
+            }
+            StmtWork::JoinWithPre(pre_state) => {
+                state.join(&pre_state);
                 continue;
             }
             StmtWork::Node(n) => n,
@@ -1164,10 +1227,13 @@ fn walk_statements_for_sinks<'a>(
                         on_sink_hit,
                     );
                 }
-                let saved = state.clone();
+                let pre_state = state.clone();
                 if let Some(alt) = node.child_by_field_name("alternative") {
+                    work.push(StmtWork::JoinWithCaptured);
                     work.push(StmtWork::Node(alt));
-                    work.push(StmtWork::Restore(saved));
+                    work.push(StmtWork::CaptureThenAndRestore(pre_state));
+                } else {
+                    work.push(StmtWork::JoinWithPre(pre_state));
                 }
                 if let Some(cons) = node.child_by_field_name("consequence") {
                     work.push(StmtWork::Node(cons));
@@ -1313,17 +1379,14 @@ fn update_taint_binding(
     state: &mut FlowState,
     summary: &LocalHelperSummary,
 ) {
-    let is_builder = is_crypto_builder_expr(rhs, source);
+    let builder_vars: Vec<String> = target_vars.iter().map(|(v, _)| v.clone()).collect();
+    update_crypto_builders(&builder_vars, rhs, source, &mut state.crypto_builders);
+
     let rhs_sanitized = expr_is_directly_sanitized(rhs, source, summary);
     let rhs_tainted = !rhs_sanitized && expr_is_tainted(rhs, source, state, summary);
     let rhs_empty = is_empty_or_null_literal(rhs, source);
 
     for (var, key_or_name_sensitive) in target_vars {
-        if is_builder {
-            state.crypto_builders.insert(var.clone());
-        } else {
-            state.crypto_builders.remove(var);
-        }
         if rhs_sanitized {
             state.tainted.remove(var);
             state.sanitized.insert(var.clone());

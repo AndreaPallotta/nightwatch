@@ -526,3 +526,126 @@ function handler(req, res) {
         Some("python")
     );
 }
+
+#[test]
+fn handles_builder_sanitizer_helpers_and_if_branch_joins() {
+    let adapter = TypeScriptAdapter;
+    let config = InvariantsConfig::default();
+
+    let src = r#"
+import crypto from "node:crypto";
+
+function hashWithBuilder(raw: string): string {
+    const h = crypto.createHash("sha256");
+    h.update(raw);
+    return h.digest("hex");
+}
+
+function badHelperThatStillSinks(db: any, raw: string): string {
+    const h = crypto.createHash("sha256");
+    h.update(raw);
+    const out = h.digest("hex");
+    db.insert({ leak: raw });
+    return out;
+}
+
+export async function saveBuilderHashed(db: any, apiKey: string) {
+    const safe = hashWithBuilder(apiKey);
+    await db.insert({ key: safe });
+}
+
+export async function callerOfBadHelper(db: any, apiKey: string) {
+    const res = badHelperThatStillSinks(db, apiKey);
+    await db.insert({ key: res });
+}
+
+export async function singleBranchSanitized(db: any, apiKey: string, cond: boolean) {
+    if (cond) {
+        apiKey = await argon2.hash(apiKey);
+    }
+    await db.insert({ key: apiKey });
+}
+
+export async function elseOnlySanitized(db: any, apiKey: string, cond: boolean) {
+    if (cond) {
+        console.log("skipping hash");
+    } else {
+        apiKey = await argon2.hash(apiKey);
+    }
+    await db.insert({ key: apiKey });
+}
+
+export async function thenOnlySanitized(db: any, apiKey: string, cond: boolean) {
+    if (cond) {
+        apiKey = await argon2.hash(apiKey);
+    } else {
+        console.log("leaving raw");
+    }
+    await db.insert({ key: apiKey });
+}
+
+export async function bothBranchesSanitized(db: any, apiKey: string, cond: boolean) {
+    if (cond) {
+        apiKey = await argon2.hash(apiKey);
+    } else {
+        apiKey = await bcrypt.hash(apiKey, 12);
+    }
+    await db.insert({ key: apiKey });
+}
+
+export async function elseIfChainPartialSanitized(db: any, apiKey: string, a: boolean, b: boolean) {
+    if (a) {
+        apiKey = await argon2.hash(apiKey);
+    } else if (b) {
+        apiKey = await bcrypt.hash(apiKey, 12);
+    } else {
+        console.log("untouched");
+    }
+    await db.insert({ key: apiKey });
+}
+"#;
+
+    let signals = adapter.analyze_file(&default_ctx("src/branches.ts", src, None, &[], &config));
+    let sink_symbols: Vec<_> = signals
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "sensitive-unsanitized-sink")
+        .filter_map(|f| f.symbol.as_deref())
+        .collect();
+
+    assert!(
+        !sink_symbols.contains(&"saveBuilderHashed"),
+        "local multi-step crypto builder helper must be recognized as sanitizer: {:?}",
+        signals.findings
+    );
+    assert!(
+        sink_symbols.contains(&"callerOfBadHelper"),
+        "local helper with a direct sink must not be treated as sanitizer: {:?}",
+        signals.findings
+    );
+    assert!(
+        sink_symbols.contains(&"singleBranchSanitized"),
+        "single-branch if must not clear pre-branch taint on unsanitized fallthrough: {:?}",
+        signals.findings
+    );
+    assert!(
+        sink_symbols.contains(&"elseOnlySanitized"),
+        "else-only sanitization must not clear taint from unsanitized then branch: {:?}",
+        signals.findings
+    );
+    assert!(
+        sink_symbols.contains(&"thenOnlySanitized"),
+        "then-only sanitization must not clear taint from unsanitized else branch: {:?}",
+        signals.findings
+    );
+    assert!(
+        sink_symbols.contains(&"elseIfChainPartialSanitized"),
+        "else-if chain with an unsanitized branch must flag post-branch sink: {:?}",
+        signals.findings
+    );
+    assert!(
+        !sink_symbols.contains(&"bothBranchesSanitized"),
+        "both branches sanitizing must produce 0 findings: {:?}",
+        signals.findings
+    );
+}
