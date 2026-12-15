@@ -210,7 +210,8 @@ impl RunStore {
                 }
                 Some(_) => {}
                 None => {
-                    self.create_fresh_run_locked(None, None)?;
+                    let base_sha = self.resolve_base_sha(None)?;
+                    self.create_fresh_run_with_sha_locked(base_sha, None)?;
                 }
             }
 
@@ -232,31 +233,54 @@ impl RunStore {
     ) -> Result<RunMeta> {
         if let Some(mut existing) = self.read_meta_locked()? {
             if existing.closed_at.is_none() {
+                if let Some(rev) = base_override {
+                    let requested_sha = self.resolve_base_sha(Some(rev))?;
+                    if requested_sha != existing.base_sha {
+                        return Err(NightwatchError::RunStore(format!(
+                            "active run '{}' already pinned base_sha '{}' (conflicts with requested base '{}' -> '{}')",
+                            existing.run_id, existing.base_sha, rev, requested_sha
+                        )));
+                    }
+                }
+                if let Some(requested_issue) = issue {
+                    if let Some(bound_issue) = existing.issue.as_deref() {
+                        if bound_issue != requested_issue {
+                            return Err(NightwatchError::RunStore(format!(
+                                "active run '{}' is already bound to issue '{}' (conflicts with requested issue '{}')",
+                                existing.run_id, bound_issue, requested_issue
+                            )));
+                        }
+                    }
+                }
                 if existing.issue.is_none() {
-                    if let Some(issue_ref) = issue {
-                        existing.issue = Some(issue_ref.to_string());
+                    if let Some(requested_issue) = issue {
+                        existing.issue = Some(requested_issue.to_string());
                         self.write_meta_atomic_locked(&existing)?;
                     }
                 }
                 return Ok(existing);
             }
+            let resolved_base = self.resolve_base_sha(base_override)?;
             self.archive_closed_run_locked(&existing)?;
+            return self.create_fresh_run_with_sha_locked(resolved_base, issue);
         }
-        self.create_fresh_run_locked(base_override, issue)
+        let resolved_base = self.resolve_base_sha(base_override)?;
+        self.create_fresh_run_with_sha_locked(resolved_base, issue)
     }
 
-    fn create_fresh_run_locked(
+    fn resolve_base_sha(&self, base_override: Option<&str>) -> Result<String> {
+        let repo = GitRepo::open(&self.repo_root)?;
+        match base_override {
+            Some(rev) => repo.resolve_base_rev(rev),
+            None => repo.head_or_empty_tree_sha(),
+        }
+    }
+
+    fn create_fresh_run_with_sha_locked(
         &self,
-        base_override: Option<&str>,
+        base_sha: String,
         issue: Option<&str>,
     ) -> Result<RunMeta> {
-        let base_sha = match base_override {
-            Some(sha) => sha.to_string(),
-            None => {
-                let repo = GitRepo::open(&self.repo_root)?;
-                repo.head_or_empty_tree_sha()?
-            }
-        };
         let meta = RunMeta {
             run_id: self.run_id.clone(),
             repo_root: self.repo_root.to_string_lossy().into_owned(),

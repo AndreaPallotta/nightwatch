@@ -103,6 +103,31 @@ impl GitRepo {
         }
     }
 
+    /// Validates and resolves a base revision (`rev`) to a canonical commit SHA, or accepts [`EMPTY_TREE_SHA`].
+    pub fn resolve_base_rev(&self, rev: &str) -> Result<String> {
+        let rev = rev.trim();
+        if rev.is_empty() || rev.starts_with('-') {
+            return Err(NightwatchError::Git(format!(
+                "invalid git revision '{rev}'"
+            )));
+        }
+        if rev == EMPTY_TREE_SHA {
+            let tree_spec = format!("{EMPTY_TREE_SHA}^{{tree}}");
+            return git_stdout(
+                &self.repo_root,
+                &["rev-parse", "--verify", "--end-of-options", &tree_spec],
+            )
+            .map(|s| s.trim().to_string());
+        }
+        let commit_spec = format!("{rev}^{{commit}}");
+        git_stdout(
+            &self.repo_root,
+            &["rev-parse", "--verify", "--end-of-options", &commit_spec],
+        )
+        .map(|s| s.trim().to_string())
+        .map_err(|_| NightwatchError::Git(format!("invalid git revision '{rev}'")))
+    }
+
     /// Returns `true` when `HEAD` does not yet point to any commit (unborn repository).
     pub fn is_unborn(&self) -> bool {
         let out = Command::new("git")
@@ -121,6 +146,11 @@ impl GitRepo {
         if rev.is_empty() {
             return Ok(None);
         }
+        if rev.starts_with('-') {
+            return Err(NightwatchError::Git(format!(
+                "invalid git revision '{rev}'"
+            )));
+        }
 
         let posix_path = to_git_rel_path(rel_path)?;
 
@@ -128,7 +158,13 @@ impl GitRepo {
         let tree_spec = format!("{rev}^{{tree}}");
         let rev_check = run_git(
             &self.repo_root,
-            &["rev-parse", "--verify", "--quiet", &tree_spec],
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &tree_spec,
+            ],
         )?;
         if !rev_check.status.success() {
             if rev == "HEAD" && self.is_unborn() {

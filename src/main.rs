@@ -39,7 +39,7 @@ enum Commands {
 enum RunAction {
     /// Start or resume the run for the current worktree and branch.
     Start {
-        /// Override pinned base commit SHA instead of using current HEAD.
+        /// Override pinned base commit SHA or git ref (resolved to commit SHA) instead of using current HEAD.
         #[arg(long)]
         base: Option<String>,
         /// Optional issue/task reference bound to this run (e.g. "#42").

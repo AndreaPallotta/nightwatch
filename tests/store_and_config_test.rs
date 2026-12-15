@@ -5,9 +5,10 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::thread;
 
 use nightwatch::config::InvariantsConfig;
-use nightwatch::git::GitRepo;
+use nightwatch::git::{GitRepo, EMPTY_TREE_SHA};
 use nightwatch::model::{
-    AssumptionEntry, DisputeEntry, Finding, FindingCategory, QuestionEntry, Severity,
+    AssumptionEntry, DisputeEntry, Finding, FindingCategory, NightwatchError, QuestionEntry,
+    Severity,
 };
 use nightwatch::run_store::RunStore;
 use tempfile::TempDir;
@@ -423,4 +424,151 @@ fn handles_unborn_repo_linked_worktrees_and_preserves_existing_invariants() {
     assert_ne!(main_meta.run_id, linked_meta.run_id);
     assert_eq!(main_meta.issue.as_deref(), Some("#10"));
     assert_eq!(linked_meta.issue.as_deref(), Some("#11"));
+}
+
+#[test]
+fn resolves_base_override_refs_to_pinned_sha_and_rejects_invalid_revs() {
+    let data_guard = DataDirGuard::new();
+    let repo_dir = init_git_repo();
+    let c1 = git(repo_dir.path(), &["rev-parse", "HEAD"]);
+
+    fs::write(repo_dir.path().join("second.rs"), "pub fn s() {}\n").expect("write second.rs");
+    git(repo_dir.path(), &["add", "second.rs"]);
+    git(repo_dir.path(), &["commit", "-m", "feat: second"]);
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+
+    // Symbolic relative ref `HEAD~1` resolves to canonical commit SHA c1
+    let meta = store
+        .start_or_resume(Some("HEAD~1"), Some("#20"))
+        .expect("start run with HEAD~1");
+    assert_eq!(meta.base_sha, c1);
+
+    // Further commits do not drift the stored base_sha
+    fs::write(repo_dir.path().join("third.rs"), "pub fn t() {}\n").expect("write third.rs");
+    git(repo_dir.path(), &["add", "third.rs"]);
+    git(repo_dir.path(), &["commit", "-m", "feat: third"]);
+    let reloaded = store
+        .active_meta()
+        .expect("load active meta")
+        .expect("meta exists");
+    assert_eq!(reloaded.base_sha, c1);
+
+    // Close and verify invalid/flag-like base_override fails without creating a new active run
+    store.close_active().expect("close run");
+
+    let bogus_err = store
+        .start_or_resume(Some("bogus-nonexistent-ref"), None)
+        .expect_err("bogus ref must fail");
+    assert!(
+        matches!(bogus_err, NightwatchError::Git(_)),
+        "expected Git error, got {bogus_err:?}"
+    );
+
+    let flag_err = store
+        .start_or_resume(Some("--verify"), None)
+        .expect_err("flag-like ref must fail");
+    assert!(
+        matches!(flag_err, NightwatchError::Git(_)),
+        "expected Git error, got {flag_err:?}"
+    );
+
+    // Closed run remains closed (failed start did not create or overwrite active meta)
+    let still_closed = store
+        .active_meta()
+        .expect("read meta")
+        .expect("archived meta still closed");
+    assert!(still_closed.closed_at.is_some());
+
+    // CLI fails cleanly with non-zero status on invalid --base
+    let bin = env!("CARGO_BIN_EXE_nightwatch");
+    let out = Command::new(bin)
+        .current_dir(repo_dir.path())
+        .env("NIGHTWATCH_DATA_DIR", data_guard.path())
+        .args(["run", "start", "--base", "bogus"])
+        .output()
+        .expect("run nightwatch");
+    assert!(!out.status.success());
+
+    // Explicit EMPTY_TREE_SHA is accepted as valid base_override
+    let empty_meta = store
+        .start_or_resume(Some(EMPTY_TREE_SHA), None)
+        .expect("EMPTY_TREE_SHA should be accepted");
+    assert_eq!(empty_meta.base_sha, EMPTY_TREE_SHA);
+}
+
+#[test]
+fn rejects_conflicting_base_override_or_issue_when_resuming_active_run() {
+    let _data_guard = DataDirGuard::new();
+    let repo_dir = init_git_repo();
+    let c1 = git(repo_dir.path(), &["rev-parse", "HEAD"]);
+
+    fs::write(repo_dir.path().join("second.rs"), "pub fn s() {}\n").expect("write second.rs");
+    git(repo_dir.path(), &["add", "second.rs"]);
+    git(repo_dir.path(), &["commit", "-m", "feat: second"]);
+    let c2 = git(repo_dir.path(), &["rev-parse", "HEAD"]);
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+
+    // Start run at c1 with no issue bound yet
+    let initial = store
+        .start_or_resume(Some(&c1), None)
+        .expect("start initial run");
+    assert_eq!(initial.base_sha, c1);
+    assert_eq!(initial.issue, None);
+
+    // Conflicting base_override must fail atomically without binding the issue
+    let base_conflict = store
+        .start_or_resume(Some(&c2), Some("#42"))
+        .expect_err("conflicting base_override must fail");
+    assert!(
+        matches!(base_conflict, NightwatchError::RunStore(_)),
+        "expected RunStore error, got {base_conflict:?}"
+    );
+    let after_failed = store
+        .active_meta()
+        .expect("read meta")
+        .expect("meta exists");
+    assert_eq!(after_failed.base_sha, c1);
+    assert_eq!(after_failed.issue, None);
+
+    // Resuming with matching short SHA and setting previously unset issue succeeds
+    let short_c1 = &c1[..7];
+    let bound = store
+        .start_or_resume(Some(short_c1), Some("#42"))
+        .expect("matching short SHA and unset issue should succeed");
+    assert_eq!(bound.base_sha, c1);
+    assert_eq!(bound.issue.as_deref(), Some("#42"));
+
+    // Resuming with identical resolved ref ("HEAD~1" == c1) and identical issue succeeds
+    let same = store
+        .start_or_resume(Some("HEAD~1"), Some("#42"))
+        .expect("equivalent base ref and equal issue should succeed");
+    assert_eq!(same.base_sha, c1);
+    assert_eq!(same.issue.as_deref(), Some("#42"));
+
+    // Resuming with None keeps base_sha and issue pinned
+    let plain_resume = store
+        .start_or_resume(None, None)
+        .expect("plain resume should succeed");
+    assert_eq!(plain_resume.base_sha, c1);
+    assert_eq!(plain_resume.issue.as_deref(), Some("#42"));
+
+    // Resuming with a different issue must fail
+    let issue_conflict = store
+        .start_or_resume(None, Some("#99"))
+        .expect_err("conflicting issue must fail");
+    assert!(
+        matches!(issue_conflict, NightwatchError::RunStore(_)),
+        "expected RunStore error, got {issue_conflict:?}"
+    );
+
+    let final_meta = store
+        .active_meta()
+        .expect("read meta")
+        .expect("meta exists");
+    assert_eq!(final_meta.base_sha, c1);
+    assert_eq!(final_meta.issue.as_deref(), Some("#42"));
 }
