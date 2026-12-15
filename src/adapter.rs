@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::rust_lang::RustAdapter;
 use crate::adapters::typescript::TypeScriptAdapter;
 use crate::config::InvariantsConfig;
 use crate::model::Finding;
@@ -102,6 +103,7 @@ impl AdapterRegistry {
     pub fn default_v1() -> Self {
         let mut registry = Self::new();
         registry.register(Box::new(TypeScriptAdapter));
+        registry.register(Box::new(RustAdapter));
         registry
     }
 }
