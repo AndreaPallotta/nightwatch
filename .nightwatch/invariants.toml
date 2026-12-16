@@ -1,0 +1,32 @@
+# Nightwatch Invariants Configuration
+# Commit this file to Git. Analyzers always load it from base_sha.
+
+[commit]
+warn_lines = 400
+max_changed_lines = 800
+warn_files = 12
+max_changed_files = 25
+exclude_globs = []
+
+[tracker]
+mode = "github_gitlab"
+# pattern = "[A-Z]{2,10}-\\d+"
+require_issue_ref = true
+
+[scope]
+protected_paths = []
+
+[rules]
+enable_orphan_exports = false
+
+# [[decisions]]
+# id = "ADR-001"
+# summary = "Short decision summary"
+# rationale = "Why this architectural choice is approved"
+# recorded_at = "2026-12-14T00:00:00Z"
+
+# [[allowlist]]
+# rule_id = "rule-id"
+# file = "src/example.rs"
+# symbol = "optional_symbol"
+# reason = "Why this specific triple is allowlisted"
