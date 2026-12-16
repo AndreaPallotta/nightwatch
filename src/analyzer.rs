@@ -82,7 +82,7 @@ pub(crate) fn run_scan_with_ledger(
         staged_only,
     )?);
 
-    let registry = AdapterRegistry::default_v1();
+    let registry = AdapterRegistry::default_v2();
     let mut detected_defaults = Vec::new();
     let mut fingerprints = Vec::new();
     let mut exports = Vec::new();
@@ -96,12 +96,17 @@ pub(crate) fn run_scan_with_ledger(
         if file.is_binary || file.status == DiffStatus::Deleted {
             continue;
         }
-        let Some(adapter) = registry.for_path(Path::new(&file.path)) else {
+        let path = Path::new(&file.path);
+        if registry.for_path(path).is_none() {
             continue;
-        };
+        }
         let Some(new_source) = load_new_source(repo, &file.path, staged_only)? else {
             continue;
         };
+        let adapters = registry.all_for_path(path, &new_source);
+        if adapters.is_empty() {
+            continue;
+        }
         let old_source = if file.status == DiffStatus::Added {
             None
         } else {
@@ -127,11 +132,13 @@ pub(crate) fn run_scan_with_ledger(
             added_lines: &added_lines,
             config: &config,
         };
-        let signals = adapter.analyze_file(&ctx);
-        raw_findings.extend(signals.findings);
-        detected_defaults.extend(signals.detected_defaults);
-        fingerprints.extend(signals.fingerprints);
-        exports.extend(signals.exports);
+        for adapter in adapters {
+            let signals = adapter.analyze_file(&ctx);
+            raw_findings.extend(signals.findings);
+            detected_defaults.extend(signals.detected_defaults);
+            fingerprints.extend(signals.fingerprints);
+            exports.extend(signals.exports);
+        }
     }
 
     check_undisclosed_assumptions(&detected_defaults, ledger, &mut raw_findings);

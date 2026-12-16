@@ -8,7 +8,7 @@ use nightwatch::briefing::{build_briefing, render_markdown, Briefing};
 use nightwatch::commit_guard::{check_commit_message, install_git_hooks};
 use nightwatch::config::{InvariantsConfig, INVARIANTS_REL_PATH};
 use nightwatch::git::GitRepo;
-use nightwatch::mcp::serve_stdio;
+use nightwatch::mcp::serve_stdio_lazy;
 use nightwatch::model::{DisputeEntry, Finding, NightwatchError};
 use nightwatch::resolve::{apply_resolutions_with_fix_out, ResolutionAction};
 use nightwatch::run_store::RunStore;
@@ -143,6 +143,12 @@ fn run_cli() -> Result<ExitCode> {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
+    if matches!(cli.command, Commands::Mcp) {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        serve_stdio_lazy(target_path, stdin.lock(), stdout.lock())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let repo = GitRepo::open(&target_path)?;
 
     match cli.command {
@@ -193,12 +199,7 @@ fn run_cli() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Mcp => {
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            serve_stdio(&repo, stdin.lock(), stdout.lock())?;
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::Mcp => unreachable!("handled prior to GitRepo::open"),
         Commands::Hook { action } => match action {
             HookAction::PreCommit => run_pre_commit_hook(&repo),
             HookAction::CommitMsg { msg_file } => run_commit_msg_hook(&repo, msg_file),

@@ -708,3 +708,63 @@ export async function properlyFinalized(db: any, apiKey: string) {
     assert!(sink_symbols.contains(&"helperUnfinalized"));
     assert!(!sink_symbols.contains(&"properlyFinalized"));
 }
+
+#[test]
+fn multi_adapter_registry_runs_all_matching_adapters_and_respects_applies_to() {
+    struct AlwaysTsxAdapter;
+    impl LanguageAdapter for AlwaysTsxAdapter {
+        fn name(&self) -> &'static str {
+            "always-tsx"
+        }
+        fn extensions(&self) -> &'static [&'static str] {
+            &[".tsx"]
+        }
+        fn analyze_file(&self, _ctx: &FileAnalysisContext<'_>) -> nightwatch::adapter::FileSignals {
+            Default::default()
+        }
+    }
+
+    struct ReactHooksPackAdapter;
+    impl LanguageAdapter for ReactHooksPackAdapter {
+        fn name(&self) -> &'static str {
+            "react-hooks"
+        }
+        fn extensions(&self) -> &'static [&'static str] {
+            &[".tsx"]
+        }
+        fn applies_to(&self, _path: &Path, source: &str) -> bool {
+            source.contains("useState")
+        }
+        fn analyze_file(&self, _ctx: &FileAnalysisContext<'_>) -> nightwatch::adapter::FileSignals {
+            Default::default()
+        }
+    }
+
+    let mut registry = AdapterRegistry::new();
+    registry.register(Box::new(AlwaysTsxAdapter));
+    registry.register(Box::new(ReactHooksPackAdapter));
+
+    assert_eq!(
+        registry
+            .for_path(Path::new("src/App.tsx"))
+            .map(|a| a.name()),
+        Some("always-tsx")
+    );
+
+    let plain_matches: Vec<&str> = registry
+        .all_for_path(Path::new("src/App.tsx"), "export const x = 1;")
+        .into_iter()
+        .map(|a| a.name())
+        .collect();
+    assert_eq!(plain_matches, vec!["always-tsx"]);
+
+    let hook_matches: Vec<&str> = registry
+        .all_for_path(Path::new("src/App.tsx"), "const [n, setN] = useState(0);")
+        .into_iter()
+        .map(|a| a.name())
+        .collect();
+    assert_eq!(hook_matches, vec!["always-tsx", "react-hooks"]);
+
+    let v2 = AdapterRegistry::default_v2();
+    assert!(v2.for_path(Path::new("src/App.tsx")).is_some());
+}
