@@ -231,6 +231,51 @@ fn call_list_invariants(repo: &GitRepo, store: &RunStore, req_id: Value) -> Valu
                 "rule_id": "assertion-count-drop",
                 "severity": "high",
                 "description": "Blocks net drops in test assertion counts"
+            },
+            {
+                "rule_id": "tls-reject-unauthorized-false",
+                "severity": "critical",
+                "description": "Blocks rejectUnauthorized: false disabling TLS certificate verification in TypeScript/JavaScript"
+            },
+            {
+                "rule_id": "jwt-alg-none",
+                "severity": "critical",
+                "description": "Blocks JWT signing or verification configured with alg: \"none\" in TypeScript/JavaScript"
+            },
+            {
+                "rule_id": "jwt-decode-without-verify",
+                "severity": "high",
+                "description": "Blocks jwt.decode(...) without a corresponding jwt.verify(...) in TypeScript/JavaScript"
+            },
+            {
+                "rule_id": "cors-wildcard-credentials",
+                "severity": "high",
+                "description": "Blocks CORS wildcard origin \"*\" combined with credentials: true in TypeScript/JavaScript"
+            },
+            {
+                "rule_id": "fail-open-catch",
+                "severity": "high",
+                "description": "Blocks catch blocks that fail open by returning true in TypeScript/JavaScript"
+            },
+            {
+                "rule_id": "tls-danger-accept-invalid-certs",
+                "severity": "critical",
+                "description": "Blocks danger_accept_invalid_certs(true) disabling TLS certificate verification in Rust"
+            },
+            {
+                "rule_id": "jwt-signature-validation-disabled",
+                "severity": "critical",
+                "description": "Blocks insecure_disable_signature_validation() disabling JWT signature verification in Rust"
+            },
+            {
+                "rule_id": "fail-open-auth",
+                "severity": "high",
+                "description": "Blocks auth checks failing open on errors (e.g. unwrap_or(true) or Err(_) => true) in Rust"
+            },
+            {
+                "rule_id": "unsafe-block",
+                "severity": "high",
+                "description": "Blocks newly introduced unsafe blocks in Rust unless allowlisted or disputed"
             }
         ]
     });

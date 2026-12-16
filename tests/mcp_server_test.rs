@@ -241,6 +241,40 @@ recorded_at = "2026-12-14T00:00:00Z"
     assert_eq!(inv_payload["base_sha"], meta.base_sha);
     assert_eq!(inv_payload["commit"]["max_changed_lines"], 250);
     assert_eq!(inv_payload["decisions"][0]["id"], "ADR-001");
+
+    let hard_rule_ids: Vec<&str> = inv_payload["hard_rules"]
+        .as_array()
+        .expect("hard_rules array")
+        .iter()
+        .filter_map(|r| r["rule_id"].as_str())
+        .collect();
+    assert_eq!(hard_rule_ids.len(), 19);
+    for expected in [
+        "invariant-tamper",
+        "protected-path",
+        "deleted-test-file",
+        "secret-literal",
+        "commit-too-large",
+        "commit-missing-issue",
+        "commit-issue-mismatch",
+        "sensitive-unsanitized-sink",
+        "skipped-test",
+        "assertion-count-drop",
+        "tls-reject-unauthorized-false",
+        "jwt-alg-none",
+        "jwt-decode-without-verify",
+        "cors-wildcard-credentials",
+        "fail-open-catch",
+        "tls-danger-accept-invalid-certs",
+        "jwt-signature-validation-disabled",
+        "fail-open-auth",
+        "unsafe-block",
+    ] {
+        assert!(
+            hard_rule_ids.contains(&expected),
+            "missing expected hard_rule {expected} in {hard_rule_ids:?}"
+        );
+    }
 }
 
 #[test]

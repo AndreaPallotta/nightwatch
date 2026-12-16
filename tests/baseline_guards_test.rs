@@ -701,3 +701,58 @@ fn pyproject_handles_pep508_extras_and_environment_markers_cleanly() {
         vec!["fastapi", "mypy", "pywin32", "ruff", "tomli", "uvicorn",]
     );
 }
+
+#[test]
+fn deleted_test_file_uses_delimiter_aware_matching() {
+    let repo_dir = init_git_repo();
+    fs::create_dir_all(repo_dir.path().join("src")).unwrap();
+    fs::create_dir_all(repo_dir.path().join("tests")).unwrap();
+
+    for path in [
+        "src/inspector.ts",
+        "src/attestation.rs",
+        "src/latest.ts",
+        "src/auth.test.ts",
+        "src/test_auth.py",
+        "src/AuthTest.java",
+        "tests/helper.rs",
+    ] {
+        fs::write(repo_dir.path().join(path), "// placeholder\n").unwrap();
+    }
+    git(repo_dir.path(), &["add", "."]);
+    git(repo_dir.path(), &["commit", "-m", "chore: seed files"]);
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let base_sha = repo.head_sha().expect("head sha");
+
+    for path in [
+        "src/inspector.ts",
+        "src/attestation.rs",
+        "src/latest.ts",
+        "src/auth.test.ts",
+        "src/test_auth.py",
+        "src/AuthTest.java",
+        "tests/helper.rs",
+    ] {
+        fs::remove_file(repo_dir.path().join(path)).unwrap();
+    }
+
+    let diff = repo.diff_since(&base_sha, false).expect("diff_since");
+    let findings = run_baseline_guards(&repo, &InvariantsConfig::default(), &diff);
+    let mut deleted_tests: Vec<&str> = findings
+        .iter()
+        .filter(|f| f.rule_id == "deleted-test-file")
+        .map(|f| f.file.as_str())
+        .collect();
+    deleted_tests.sort();
+
+    assert_eq!(
+        deleted_tests,
+        vec![
+            "src/AuthTest.java",
+            "src/auth.test.ts",
+            "src/test_auth.py",
+            "tests/helper.rs",
+        ]
+    );
+}

@@ -593,7 +593,13 @@ fn function_body_is_sanitizer(body: Node<'_>, source: &str, summary: &LocalHelpe
                 }
             }
             "call_expression" => {
-                if is_sanitizer_call(n, source, &summary.sanitizers, &summary.all_local_names) {
+                if is_sanitizer_call(
+                    n,
+                    source,
+                    &crypto_builders,
+                    &summary.sanitizers,
+                    &summary.all_local_names,
+                ) {
                     has_sanitizer_call = true;
                 } else if direct_sink_kind(n, source, &crypto_builders).is_some() {
                     has_direct_sink = true;
@@ -778,10 +784,6 @@ fn has_sanitizer_keyword(ident: &str) -> bool {
                 | "masked"
                 | "digest"
                 | "cipher"
-                | "createhash"
-                | "createhmac"
-                | "createcipher"
-                | "createcipheriv"
         )
     })
 }
@@ -789,12 +791,34 @@ fn has_sanitizer_keyword(ident: &str) -> bool {
 fn is_sanitizer_call(
     call: Node<'_>,
     source: &str,
+    crypto_builders: &HashSet<String>,
     local_sanitizers: &HashSet<String>,
     all_local_names: &HashSet<String>,
 ) -> bool {
     let segments = callee_segments(call, source);
     if segments.is_empty() {
         return false;
+    }
+    if segments
+        .iter()
+        .any(|seg| matches!(seg.as_str(), "createHash" | "createHmac"))
+    {
+        return segments.iter().any(|seg| seg == "digest");
+    }
+    if segments
+        .iter()
+        .any(|seg| matches!(seg.as_str(), "createCipheriv" | "createCipher"))
+    {
+        return segments.iter().any(|seg| seg == "final");
+    }
+    if segments
+        .first()
+        .is_some_and(|first| crypto_builders.contains(first))
+    {
+        return matches!(
+            segments.last().map(String::as_str),
+            Some("digest" | "final")
+        );
     }
     if segments.len() == 1 {
         if local_sanitizers.contains(&segments[0]) {
@@ -813,14 +837,6 @@ fn is_sanitizer_call(
         ) {
             return true;
         }
-    }
-    if segments.iter().any(|seg| {
-        matches!(
-            seg.as_str(),
-            "createHash" | "createHmac" | "createCipheriv" | "createCipher"
-        )
-    }) {
-        return true;
     }
     segments
         .last()
@@ -844,12 +860,20 @@ fn is_crypto_builder_expr(expr: Node<'_>, source: &str) -> bool {
     if cur.kind() != "call_expression" {
         return false;
     }
-    callee_segments(cur, source).iter().any(|seg| {
-        matches!(
-            seg.as_str(),
-            "createHash" | "createHmac" | "createCipheriv" | "createCipher"
-        )
-    })
+    let segments = callee_segments(cur, source);
+    if segments
+        .iter()
+        .any(|seg| matches!(seg.as_str(), "createHash" | "createHmac"))
+    {
+        return !segments.iter().any(|seg| seg == "digest");
+    }
+    if segments
+        .iter()
+        .any(|seg| matches!(seg.as_str(), "createCipheriv" | "createCipher"))
+    {
+        return !segments.iter().any(|seg| seg == "final");
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -942,14 +966,25 @@ impl FlowState {
     }
 }
 
-fn expr_contains_sanitizer(expr: Node<'_>, source: &str, summary: &LocalHelperSummary) -> bool {
+fn expr_contains_sanitizer(
+    expr: Node<'_>,
+    source: &str,
+    crypto_builders: &HashSet<String>,
+    summary: &LocalHelperSummary,
+) -> bool {
     let mut found = false;
     walk_cursor(expr, |n| {
         if found || is_function_kind(n.kind()) {
             return false;
         }
         if n.kind() == "call_expression"
-            && is_sanitizer_call(n, source, &summary.sanitizers, &summary.all_local_names)
+            && is_sanitizer_call(
+                n,
+                source,
+                crypto_builders,
+                &summary.sanitizers,
+                &summary.all_local_names,
+            )
         {
             found = true;
             return false;
@@ -971,9 +1006,13 @@ fn expr_is_tainted(
             return false;
         }
         match n.kind() {
-            "call_expression" => {
-                !is_sanitizer_call(n, source, &summary.sanitizers, &summary.all_local_names)
-            }
+            "call_expression" => !is_sanitizer_call(
+                n,
+                source,
+                &state.crypto_builders,
+                &summary.sanitizers,
+                &summary.all_local_names,
+            ),
             "pair" => {
                 // Only inspect the value expression in `{ key: value }`, not the property key name.
                 if let Some(val) = n.child_by_field_name("value") {
@@ -1382,7 +1421,7 @@ fn update_taint_binding(
     let builder_vars: Vec<String> = target_vars.iter().map(|(v, _)| v.clone()).collect();
     update_crypto_builders(&builder_vars, rhs, source, &mut state.crypto_builders);
 
-    let rhs_sanitized = expr_is_directly_sanitized(rhs, source, summary);
+    let rhs_sanitized = expr_is_directly_sanitized(rhs, source, &state.crypto_builders, summary);
     let rhs_tainted = !rhs_sanitized && expr_is_tainted(rhs, source, state, summary);
     let rhs_empty = is_empty_or_null_literal(rhs, source);
 
@@ -1399,20 +1438,32 @@ fn update_taint_binding(
     }
 }
 
-fn expr_is_directly_sanitized(expr: Node<'_>, source: &str, summary: &LocalHelperSummary) -> bool {
+fn expr_is_directly_sanitized(
+    expr: Node<'_>,
+    source: &str,
+    crypto_builders: &HashSet<String>,
+    summary: &LocalHelperSummary,
+) -> bool {
     let cur = unwrap_transparent_expr(expr);
     if cur.kind() == "call_expression"
-        && is_sanitizer_call(cur, source, &summary.sanitizers, &summary.all_local_names)
+        && is_sanitizer_call(
+            cur,
+            source,
+            crypto_builders,
+            &summary.sanitizers,
+            &summary.all_local_names,
+        )
     {
         return true;
     }
-    expr_contains_sanitizer(cur, source, summary)
-        && !expr_has_non_sanitized_sensitive_ref(cur, source, summary)
+    expr_contains_sanitizer(cur, source, crypto_builders, summary)
+        && !expr_has_non_sanitized_sensitive_ref(cur, source, crypto_builders, summary)
 }
 
 fn expr_has_non_sanitized_sensitive_ref(
     expr: Node<'_>,
     source: &str,
+    crypto_builders: &HashSet<String>,
     summary: &LocalHelperSummary,
 ) -> bool {
     let mut found = false;
@@ -1421,7 +1472,13 @@ fn expr_has_non_sanitized_sensitive_ref(
             return false;
         }
         if n.kind() == "call_expression"
-            && is_sanitizer_call(n, source, &summary.sanitizers, &summary.all_local_names)
+            && is_sanitizer_call(
+                n,
+                source,
+                crypto_builders,
+                &summary.sanitizers,
+                &summary.all_local_names,
+            )
         {
             return false;
         }
@@ -1452,7 +1509,13 @@ fn check_expr_calls_for_sinks<'a>(
         if n.kind() != "call_expression" {
             return true;
         }
-        if is_sanitizer_call(n, source, &summary.sanitizers, &summary.all_local_names) {
+        if is_sanitizer_call(
+            n,
+            source,
+            &state.crypto_builders,
+            &summary.sanitizers,
+            &summary.all_local_names,
+        ) {
             return false;
         }
         if let Some((_, label)) = direct_sink_kind(n, source, &state.crypto_builders) {

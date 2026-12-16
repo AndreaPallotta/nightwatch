@@ -649,3 +649,62 @@ export async function elseIfChainPartialSanitized(db: any, apiKey: string, a: bo
         signals.findings
     );
 }
+
+#[test]
+fn requires_digest_or_final_for_crypto_builder_sanitization() {
+    let adapter = TypeScriptAdapter;
+    let config = InvariantsConfig::default();
+
+    let src = r#"
+import crypto from "node:crypto";
+
+function unfinalizedHelper(raw: string) {
+    const h = crypto.createHash("sha256");
+    h.update(raw);
+    return raw;
+}
+
+export async function inlineUnfinalized(db: any, apiKey: string) {
+    await db.insert({ key: crypto.createHash("sha256").update(apiKey) });
+}
+
+export async function varUnfinalized(db: any, apiKey: string) {
+    const partial = crypto.createHash("sha256").update(apiKey);
+    await db.insert({ key: partial });
+}
+
+export async function helperUnfinalized(db: any, apiKey: string) {
+    const res = unfinalizedHelper(apiKey);
+    await db.insert({ key: res });
+}
+
+export async function properlyFinalized(db: any, apiKey: string) {
+    const digest = crypto.createHash("sha256").update(apiKey).digest("hex");
+    await db.insert({ key: digest });
+
+    const c = crypto.createCipheriv("aes-256-gcm", digest, digest);
+    c.update(apiKey);
+    const enc = c.final("hex");
+    await db.update({ key: enc });
+}
+"#;
+
+    let signals = adapter.analyze_file(&default_ctx(
+        "src/crypto_builders.ts",
+        src,
+        None,
+        &[],
+        &config,
+    ));
+    let sink_symbols: Vec<_> = signals
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "sensitive-unsanitized-sink")
+        .filter_map(|f| f.symbol.as_deref())
+        .collect();
+
+    assert!(sink_symbols.contains(&"inlineUnfinalized"));
+    assert!(sink_symbols.contains(&"varUnfinalized"));
+    assert!(sink_symbols.contains(&"helperUnfinalized"));
+    assert!(!sink_symbols.contains(&"properlyFinalized"));
+}

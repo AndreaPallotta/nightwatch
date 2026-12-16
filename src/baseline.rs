@@ -156,8 +156,34 @@ fn is_test_path(path: &str) -> bool {
             }
         }
     }
-    let file_lower = segments[segments.len() - 1].to_ascii_lowercase();
-    file_lower.contains("test") || file_lower.contains("spec")
+    is_test_filename(segments[segments.len() - 1])
+}
+
+fn is_test_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains("_test.")
+        || lower.contains("_spec.")
+        || lower.contains("-test.")
+        || lower.contains("-spec.")
+        || lower.starts_with("test_")
+        || lower.starts_with("spec_")
+        || lower.starts_with("test-")
+        || lower.starts_with("spec-")
+        || lower.starts_with("test.")
+        || lower.starts_with("tests.")
+        || lower.starts_with("spec.")
+        || lower.starts_with("specs.")
+        || matches!(lower.as_str(), "test" | "tests" | "spec" | "specs")
+    {
+        return true;
+    }
+    let stem = file_name.split('.').next().unwrap_or(file_name);
+    stem.ends_with("Test")
+        || stem.ends_with("Tests")
+        || stem.ends_with("Spec")
+        || stem.ends_with("Specs")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

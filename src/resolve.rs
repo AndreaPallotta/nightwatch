@@ -489,6 +489,7 @@ fn update_invariants_file(
 
     let mut rendered = raw;
     if !decisions_to_append.is_empty() {
+        rendered = strip_top_level_empty_array(&rendered, "decisions");
         let block = toml::to_string_pretty(&DecisionsAppend {
             decisions: &decisions_to_append,
         })?;
@@ -496,6 +497,7 @@ fn update_invariants_file(
     }
 
     if !allowlist_to_append.is_empty() {
+        rendered = strip_top_level_empty_array(&rendered, "allowlist");
         let block = toml::to_string_pretty(&AllowlistAppend {
             allowlist: &allowlist_to_append,
         })?;
@@ -509,6 +511,36 @@ fn update_invariants_file(
         write_atomic_file(&target, rendered.as_bytes())?;
     }
     Ok(target)
+}
+
+fn strip_top_level_empty_array(raw: &str, key: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_top_level = true;
+
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if in_top_level && trimmed.starts_with('[') {
+            in_top_level = false;
+        }
+        if in_top_level && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let without_comment = trimmed.split('#').next().unwrap_or(trimmed).trim();
+            if let Some((lhs, rhs)) = without_comment.split_once('=') {
+                let rhs = rhs.trim();
+                if lhs.trim() == key
+                    && rhs.starts_with('[')
+                    && rhs.ends_with(']')
+                    && rhs[1..rhs.len() - 1]
+                        .chars()
+                        .all(|c| c.is_ascii_whitespace())
+                {
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+
+    out
 }
 
 fn append_toml_block(dest: &mut String, block: &str) {
@@ -822,5 +854,44 @@ mod tests {
         );
         assert!(err_q_allow.is_err());
         assert!(!repo_dir.join(INVARIANTS_REL_PATH).exists());
+    }
+
+    #[test]
+    fn updates_invariants_with_inline_empty_decisions_and_allowlist_arrays() {
+        let (_tmp, repo_dir) = setup_repo();
+        let inv_path = repo_dir.join(INVARIANTS_REL_PATH);
+        fs::create_dir_all(inv_path.parent().expect("parent")).unwrap();
+        fs::write(
+            &inv_path,
+            "# top header\ndecisions = [] # empty\nallowlist = [ ]\n\n[scope]\nprotected_paths = [\"infra/**\"]\n",
+        )
+        .unwrap();
+
+        let decision = DecisionRecord {
+            id: "ADR-200".to_string(),
+            summary: "Auth mode: RS256".to_string(),
+            rationale: "Strict asymmetric signing".to_string(),
+            recorded_at: "2026-12-16T00:00:00Z".to_string(),
+        };
+        let allow = AllowlistEntry {
+            rule_id: "new-dependency".to_string(),
+            file: "Cargo.toml".to_string(),
+            symbol: Some("serde".to_string()),
+            reason: "Serialization".to_string(),
+        };
+
+        let updated = update_invariants_file(&repo_dir, &[decision], &[allow])
+            .expect("update_invariants_file should replace top-level empty arrays");
+        let text = fs::read_to_string(updated).unwrap();
+        assert!(text.contains("# top header"));
+        assert!(!text.contains("decisions = []"));
+        assert!(!text.contains("allowlist = [ ]"));
+
+        let parsed: InvariantsConfig = toml::from_str(&text).expect("valid merged toml");
+        assert_eq!(parsed.decisions.len(), 1);
+        assert_eq!(parsed.decisions[0].id, "ADR-200");
+        assert_eq!(parsed.allowlist.len(), 1);
+        assert_eq!(parsed.allowlist[0].symbol.as_deref(), Some("serde"));
+        assert_eq!(parsed.scope.protected_paths, vec!["infra/**"]);
     }
 }
