@@ -8,6 +8,8 @@ pub mod config;
 pub mod git;
 pub mod mcp;
 pub mod model;
+pub mod resolve;
 pub mod run_store;
+pub mod verifier;
 
 pub use model::{NightwatchError, Result};

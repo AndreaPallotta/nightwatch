@@ -80,7 +80,25 @@ impl RunStore {
             .join(repo_hash)
             .join("runs")
             .join(&run_id);
-        fs::create_dir_all(&run_dir)?;
+        Self::open_dir_with_id(repo, &run_dir, run_id)
+    }
+
+    /// Opens a run store backed directly by an explicit `run_dir` directory.
+    ///
+    /// Useful when callers already hold a resolved run directory path (e.g. `resolve::apply_resolutions`).
+    pub fn open_dir(repo: &GitRepo, run_dir: &Path) -> Result<Self> {
+        let branch = repo.branch_name();
+        let fallback_id = run_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| sanitize_branch_label(branch));
+        Self::open_dir_with_id(repo, run_dir, fallback_id)
+    }
+
+    fn open_dir_with_id(repo: &GitRepo, run_dir: &Path, run_id: String) -> Result<Self> {
+        fs::create_dir_all(run_dir)?;
 
         let lock_path = run_dir.join(".lock");
         let meta_path = run_dir.join("meta.json");
@@ -89,9 +107,9 @@ impl RunStore {
         Ok(Self {
             repo_root: repo.repo_root().to_path_buf(),
             worktree_id: repo.worktree_id().to_string(),
-            branch: branch.to_string(),
+            branch: repo.branch_name().to_string(),
             run_id,
-            run_dir,
+            run_dir: run_dir.to_path_buf(),
             lock_path,
             meta_path,
             ledger_path,
@@ -182,6 +200,32 @@ impl RunStore {
             let tmp_path = self.run_dir.join("briefing.md.tmp");
             write_atomic_bytes_locked(&tmp_path, &briefing_path, markdown.as_bytes())?;
             Ok(Some(briefing_path))
+        })
+    }
+
+    /// Persists `fix-plan.md` inside the run directory atomically under exclusive `flock`.
+    ///
+    /// Skips writing and returns `Ok(None)` if no run (`meta.json`) exists yet.
+    pub fn save_fix_plan(&self, markdown: &str) -> Result<Option<PathBuf>> {
+        self.with_lock(|| {
+            if self.read_meta_locked()?.is_none() {
+                return Ok(None);
+            }
+            let fix_plan_path = self.run_dir.join("fix-plan.md");
+            let tmp_path = self.run_dir.join("fix-plan.md.tmp");
+            write_atomic_bytes_locked(&tmp_path, &fix_plan_path, markdown.as_bytes())?;
+            Ok(Some(fix_plan_path))
+        })
+    }
+
+    /// Persists `fix-plan.md` inside `run_dir` atomically under exclusive `flock`, even if
+    /// `meta.json` has not been created yet (used when explicitly writing a resolution fix plan).
+    pub(crate) fn save_fix_plan_unconditional(&self, markdown: &str) -> Result<PathBuf> {
+        self.with_lock(|| {
+            let fix_plan_path = self.run_dir.join("fix-plan.md");
+            let tmp_path = self.run_dir.join("fix-plan.md.tmp");
+            write_atomic_bytes_locked(&tmp_path, &fix_plan_path, markdown.as_bytes())?;
+            Ok(fix_plan_path)
         })
     }
 
@@ -339,6 +383,10 @@ impl RunStore {
         let briefing_path = self.run_dir.join("briefing.md");
         if briefing_path.exists() {
             fs::rename(&briefing_path, archive_dir.join("briefing.md"))?;
+        }
+        let fix_plan_path = self.run_dir.join("fix-plan.md");
+        if fix_plan_path.exists() {
+            fs::rename(&fix_plan_path, archive_dir.join("fix-plan.md"))?;
         }
         Ok(())
     }

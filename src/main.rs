@@ -4,12 +4,13 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use nightwatch::analyzer::{is_finding_suppressed, run_scan, run_scan_since, ScanReport};
-use nightwatch::briefing::{build_briefing, render_markdown};
+use nightwatch::briefing::{build_briefing, render_markdown, Briefing};
 use nightwatch::commit_guard::{check_commit_message, install_git_hooks};
 use nightwatch::config::{InvariantsConfig, INVARIANTS_REL_PATH};
 use nightwatch::git::GitRepo;
 use nightwatch::mcp::serve_stdio;
-use nightwatch::model::{DisputeEntry, Finding};
+use nightwatch::model::{DisputeEntry, Finding, NightwatchError};
+use nightwatch::resolve::{apply_resolutions_with_fix_out, ResolutionAction};
 use nightwatch::run_store::RunStore;
 use nightwatch::Result;
 
@@ -70,6 +71,33 @@ enum Commands {
         /// Prepend Obsidian YAML frontmatter and [[Home]] / [[<repo>]] wikilinks.
         #[arg(long)]
         obsidian: bool,
+    },
+    /// Resolve Post-Run Briefing items (lock advisory ADRs, allowlist false positives, or queue fix-plan.md).
+    Resolve {
+        /// Item ID(s) to Approve & Lock as advisory decisions in .nightwatch/invariants.toml.
+        #[arg(long = "approve", value_name = "ID")]
+        approve: Vec<String>,
+        /// Rationale note(s) paired with --approve (one per --approve, or one shared note).
+        #[arg(long = "note", value_name = "TEXT")]
+        note: Vec<String>,
+        /// Item ID(s) to Reject & Queue into fix-plan.md.
+        #[arg(long = "reject", value_name = "ID")]
+        reject: Vec<String>,
+        /// Fix instruction(s) paired with --reject (one per --reject, or one shared instruction).
+        #[arg(long = "instruction", value_name = "TEXT")]
+        instruction: Vec<String>,
+        /// Item ID(s) to Dismiss & Allowlist as a scoped (rule_id, file, symbol) suppression.
+        #[arg(long = "dismiss", value_name = "ID")]
+        dismiss: Vec<String>,
+        /// Reason(s) paired with --dismiss (one per --dismiss, or one shared reason).
+        #[arg(long = "reason", value_name = "TEXT")]
+        reason: Vec<String>,
+        /// Optional output path for generated fix-plan.md (defaults to <run_dir>/fix-plan.md).
+        #[arg(long = "fix-out", value_name = "PATH")]
+        fix_out: Option<PathBuf>,
+        /// Close the active run after applying resolutions.
+        #[arg(long)]
+        close: bool,
     },
 }
 
@@ -218,6 +246,77 @@ fn run_cli() -> Result<ExitCode> {
                 fs::write(&export_path, &markdown)?;
             }
             print!("{markdown}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Resolve {
+            approve,
+            note,
+            reject,
+            instruction,
+            dismiss,
+            reason,
+            fix_out,
+            close,
+        } => {
+            let store = RunStore::open(&repo)?;
+            let items =
+                build_resolution_items(&approve, &note, &reject, &instruction, &dismiss, &reason)?;
+
+            if items.is_empty() && !close {
+                let briefing = build_briefing(&repo, &store)?;
+                print_pending_resolution_items(&briefing);
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            if !items.is_empty() {
+                let summary = apply_resolutions_with_fix_out(
+                    repo.repo_root(),
+                    store.run_dir(),
+                    &items,
+                    fix_out.as_deref(),
+                )?;
+                if !summary.approved_decisions.is_empty() {
+                    println!(
+                        "Locked {} advisory decision(s) into {}",
+                        summary.approved_decisions.len(),
+                        summary
+                            .invariants_path
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| INVARIANTS_REL_PATH.to_string())
+                    );
+                }
+                if !summary.allowlisted_entries.is_empty() {
+                    println!(
+                        "Recorded {} allowlist suppression(s) in {}",
+                        summary.allowlisted_entries.len(),
+                        summary
+                            .invariants_path
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| INVARIANTS_REL_PATH.to_string())
+                    );
+                }
+                if let Some(invariants_path) = &summary.invariants_path {
+                    println!(
+                        "Commit {} so future runs load updated invariants from base_sha.",
+                        invariants_path.display()
+                    );
+                }
+                if let Some(fix_plan_path) = &summary.fix_plan_path {
+                    println!(
+                        "Queued {} fix item(s) in {}",
+                        summary.rejected_items.len(),
+                        fix_plan_path.display()
+                    );
+                }
+            }
+
+            if close {
+                store.close_active()?;
+                println!("Closed active run in {}", store.run_dir().display());
+            }
+
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -380,4 +479,171 @@ fn report_hook_findings(hook_name: &str, findings: &[Finding]) -> ExitCode {
         "Fix the violation(s) or call `nightwatch_dispute_finding` if genuinely a false positive."
     );
     ExitCode::FAILURE
+}
+
+fn pair_action_values<'a>(
+    ids: &'a [String],
+    values: &'a [String],
+    id_flag: &str,
+    value_flag: &str,
+    required: bool,
+) -> Result<Vec<(&'a str, &'a str)>> {
+    if ids.is_empty() {
+        if !values.is_empty() {
+            return Err(NightwatchError::Config(format!(
+                "{value_flag} requires at least one {id_flag} <ID>"
+            )));
+        }
+        return Ok(Vec::new());
+    }
+
+    if values.is_empty() {
+        if required {
+            return Err(NightwatchError::Config(format!(
+                "{id_flag} requires {value_flag} <TEXT>"
+            )));
+        }
+        return Ok(ids.iter().map(|id| (id.as_str(), "")).collect());
+    }
+
+    if values.len() == 1 {
+        let shared = values[0].as_str();
+        return Ok(ids.iter().map(|id| (id.as_str(), shared)).collect());
+    }
+
+    if values.len() != ids.len() {
+        return Err(NightwatchError::Config(format!(
+            "expected 1 or {} {value_flag} value(s) to match {id_flag}, got {}",
+            ids.len(),
+            values.len()
+        )));
+    }
+
+    Ok(ids
+        .iter()
+        .zip(values.iter())
+        .map(|(id, val)| (id.as_str(), val.as_str()))
+        .collect())
+}
+
+fn build_resolution_items(
+    approve: &[String],
+    note: &[String],
+    reject: &[String],
+    instruction: &[String],
+    dismiss: &[String],
+    reason: &[String],
+) -> Result<Vec<(String, ResolutionAction)>> {
+    let mut items = Vec::with_capacity(approve.len() + reject.len() + dismiss.len());
+
+    for (id, n) in pair_action_values(approve, note, "--approve", "--note", false)? {
+        items.push((
+            id.to_string(),
+            ResolutionAction::ApproveLock {
+                note: n.to_string(),
+            },
+        ));
+    }
+
+    for (id, instr) in pair_action_values(reject, instruction, "--reject", "--instruction", true)? {
+        items.push((
+            id.to_string(),
+            ResolutionAction::RejectFix {
+                instruction: instr.to_string(),
+            },
+        ));
+    }
+
+    for (id, r) in pair_action_values(dismiss, reason, "--dismiss", "--reason", true)? {
+        items.push((
+            id.to_string(),
+            ResolutionAction::DismissAllowlist {
+                reason: r.to_string(),
+            },
+        ));
+    }
+
+    Ok(items)
+}
+
+fn print_pending_resolution_items(briefing: &Briefing) {
+    println!("Pending briefing items for run `{}`:", briefing.run_id);
+    let mut any = false;
+
+    if !briefing.disputed.is_empty() {
+        any = true;
+        println!("\nDisputed Findings:");
+        for d in &briefing.disputed {
+            let sym = d
+                .symbol
+                .as_deref()
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
+            println!(
+                "  - {} {}{} ({}): {}",
+                d.finding_id, d.rule_id, sym, d.file, d.reason
+            );
+        }
+    }
+
+    if !briefing.hard_violations.is_empty() {
+        any = true;
+        println!("\nHard Violations:");
+        for rf in &briefing.hard_violations {
+            let f = &rf.finding;
+            println!(
+                "  - {} [{}] {}{} ({}): {}",
+                f.id,
+                f.severity,
+                f.rule_id,
+                format_finding_symbol(f),
+                format_finding_location(f),
+                f.message
+            );
+        }
+    }
+
+    if !briefing.open_questions.is_empty() {
+        any = true;
+        println!("\nOpen Questions:");
+        for q in &briefing.open_questions {
+            println!(
+                "  - {} {} (default: {})",
+                q.id, q.question, q.default_chosen
+            );
+        }
+    }
+
+    if !briefing.assumptions.is_empty() {
+        any = true;
+        println!("\nAssumptions:");
+        for a in &briefing.assumptions {
+            println!("  - {} [{}] {}", a.id, a.source.tag(), a.summary);
+        }
+    }
+
+    if !briefing.structural_slop.is_empty() {
+        any = true;
+        println!("\nStructural Slop:");
+        for rf in &briefing.structural_slop {
+            let f = &rf.finding;
+            println!(
+                "  - {} {}{} ({}): {}",
+                f.id,
+                f.rule_id,
+                format_finding_symbol(f),
+                format_finding_location(f),
+                f.message
+            );
+        }
+    }
+
+    if !any {
+        println!("  (none)");
+    }
+
+    println!("\nResolve items with:");
+    println!("  nightwatch resolve --approve <ID> --note \"Rationale\"");
+    println!("  nightwatch resolve --dismiss <ID> --reason \"Why false positive\"");
+    println!("  nightwatch resolve --reject <ID> --instruction \"Exact fix to apply\" [--fix-out path] [--close]");
 }
