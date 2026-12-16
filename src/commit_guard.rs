@@ -64,6 +64,120 @@ fn is_size_excluded(file: &DiffFile, user_globs: &[GlobMatcher]) -> bool {
         .any(|matcher| matcher.is_match(&file.path))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CommitSizeMetrics {
+    changed_files: usize,
+    changed_lines: usize,
+}
+
+fn measure_diff_size(diff: &[DiffFile], user_globs: &[GlobMatcher]) -> CommitSizeMetrics {
+    let mut changed_files = 0usize;
+    let mut changed_lines = 0usize;
+    for file in diff {
+        if is_size_excluded(file, user_globs) {
+            continue;
+        }
+        changed_files += 1;
+        changed_lines = changed_lines
+            .saturating_add(file.added_lines)
+            .saturating_add(file.removed_lines);
+    }
+    CommitSizeMetrics {
+        changed_files,
+        changed_lines,
+    }
+}
+
+fn format_scoped_size_finding(
+    rule_id: &str,
+    severity: Severity,
+    threshold_desc: &str,
+    cap_lines: usize,
+    cap_files: usize,
+    action_suffix: &str,
+    hits: &[(&str, CommitSizeMetrics)],
+) -> Finding {
+    let message = if hits.len() == 1 {
+        let (label, m) = hits[0];
+        format!(
+            "{label} changes {} lines across {} non-excluded files, exceeding {threshold_desc} ({cap_lines} lines / {cap_files} files){action_suffix}",
+            m.changed_lines, m.changed_files
+        )
+    } else {
+        let details: Vec<String> = hits
+            .iter()
+            .map(|(label, m)| {
+                format!(
+                    "{label} ({} lines / {} files)",
+                    m.changed_lines, m.changed_files
+                )
+            })
+            .collect();
+        format!(
+            "{} commits/diffs exceed {threshold_desc} ({cap_lines} lines / {cap_files} files): {}{action_suffix}",
+            hits.len(),
+            details.join(", ")
+        )
+    };
+
+    Finding::new(
+        rule_id,
+        "(commit)",
+        None,
+        None,
+        severity,
+        FindingCategory::CommitHygiene,
+        message,
+    )
+}
+
+fn evaluate_commit_size_scopes(
+    config: &InvariantsConfig,
+    scopes: &[(&str, CommitSizeMetrics)],
+) -> Vec<Finding> {
+    let mut too_large = Vec::new();
+    let mut warns = Vec::new();
+
+    for &(label, metrics) in scopes {
+        let exceeds_max = metrics.changed_lines > config.commit.max_changed_lines
+            || metrics.changed_files > config.commit.max_changed_files;
+        if exceeds_max {
+            too_large.push((label, metrics));
+            continue;
+        }
+        let exceeds_warn = metrics.changed_lines > config.commit.warn_lines
+            || metrics.changed_files > config.commit.warn_files;
+        if exceeds_warn {
+            warns.push((label, metrics));
+        }
+    }
+
+    let mut findings = Vec::new();
+    if !too_large.is_empty() {
+        findings.push(format_scoped_size_finding(
+            "commit-too-large",
+            Severity::High,
+            "maximum cap",
+            config.commit.max_changed_lines,
+            config.commit.max_changed_files,
+            "; split into smaller commits",
+            &too_large,
+        ));
+    }
+    if !warns.is_empty() {
+        findings.push(format_scoped_size_finding(
+            "commit-size-warn",
+            Severity::Medium,
+            "warning threshold",
+            config.commit.warn_lines,
+            config.commit.warn_files,
+            "",
+            &warns,
+        ));
+    }
+    findings
+}
+
 /// Checks non-excluded changed files and lines against `[commit]` warning and hard-block caps.
 ///
 /// Excludes binary files, standard lockfiles (`Cargo.lock`, `package-lock.json`,
@@ -76,53 +190,31 @@ pub fn check_commit_size(config: &InvariantsConfig, diff: &[DiffFile]) -> Vec<Fi
         .filter_map(|pat| compile_exclude_glob(pat))
         .collect();
 
-    let mut changed_files = 0usize;
-    let mut changed_lines = 0usize;
-    for file in diff {
-        if is_size_excluded(file, &user_globs) {
-            continue;
-        }
-        changed_files += 1;
-        changed_lines = changed_lines
-            .saturating_add(file.added_lines)
-            .saturating_add(file.removed_lines);
+    let metrics = measure_diff_size(diff, &user_globs);
+    evaluate_commit_size_scopes(config, &[("Commit", metrics)])
+}
+
+/// Evaluates commit-size caps independently for each `(label, diff)` scope without summing them.
+pub(crate) fn check_scoped_commit_sizes(
+    config: &InvariantsConfig,
+    scopes: &[(&str, &[DiffFile])],
+) -> Vec<Finding> {
+    if scopes.is_empty() {
+        return Vec::new();
     }
 
-    let exceeds_max = changed_lines > config.commit.max_changed_lines
-        || changed_files > config.commit.max_changed_files;
-    if exceeds_max {
-        return vec![Finding::new(
-            "commit-too-large",
-            "(commit)",
-            None,
-            None,
-            Severity::High,
-            FindingCategory::CommitHygiene,
-            format!(
-                "Commit changes {changed_lines} lines across {changed_files} non-excluded files, exceeding maximum cap ({} lines / {} files); split into smaller commits",
-                config.commit.max_changed_lines, config.commit.max_changed_files
-            ),
-        )];
-    }
+    let user_globs: Vec<GlobMatcher> = config
+        .commit
+        .exclude_globs
+        .iter()
+        .filter_map(|pat| compile_exclude_glob(pat))
+        .collect();
 
-    let exceeds_warn =
-        changed_lines > config.commit.warn_lines || changed_files > config.commit.warn_files;
-    if exceeds_warn {
-        return vec![Finding::new(
-            "commit-size-warn",
-            "(commit)",
-            None,
-            None,
-            Severity::Medium,
-            FindingCategory::CommitHygiene,
-            format!(
-                "Commit changes {changed_lines} lines across {changed_files} non-excluded files, exceeding warning threshold ({} lines / {} files)",
-                config.commit.warn_lines, config.commit.warn_files
-            ),
-        )];
-    }
-
-    Vec::new()
+    let measured: Vec<(&str, CommitSizeMetrics)> = scopes
+        .iter()
+        .map(|&(label, diff)| (label, measure_diff_size(diff, &user_globs)))
+        .collect();
+    evaluate_commit_size_scopes(config, &measured)
 }
 
 /// Validates a commit message against `[tracker]` rules and optional run-scoped `run_issue`.

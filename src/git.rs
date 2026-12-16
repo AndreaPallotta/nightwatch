@@ -47,6 +47,13 @@ pub struct DiffFile {
     pub hunks: Vec<DiffHunk>,
 }
 
+/// Commit SHA and parent SHAs returned by [`GitRepo::commits_since`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub parents: Vec<String>,
+}
+
 /// Lightweight handle to a Git repository and its current worktree/branch identity.
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -344,6 +351,129 @@ impl GitRepo {
         Ok(files)
     }
 
+    /// Lists commits reachable from `HEAD` after `base_sha` in chronological (`--reverse`) order.
+    ///
+    /// Returns an empty vector when the repository is unborn or when `base_sha == HEAD`.
+    pub fn commits_since(&self, base_sha: &str) -> Result<Vec<CommitInfo>> {
+        if self.is_unborn() {
+            return Ok(Vec::new());
+        }
+        let resolved_base = self.resolve_base_rev(base_sha)?;
+        let head_sha = self.head_sha()?;
+        if resolved_base == head_sha {
+            return Ok(Vec::new());
+        }
+
+        let out = if resolved_base == EMPTY_TREE_SHA {
+            self.run_git(&["rev-list", "--reverse", "--parents", "HEAD"])?
+        } else {
+            let range = format!("{resolved_base}..HEAD");
+            self.run_git(&[
+                "rev-list",
+                "--reverse",
+                "--parents",
+                "--end-of-options",
+                &range,
+            ])?
+        };
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(NightwatchError::Git(format!(
+                "git rev-list --parents failed: {}",
+                stderr.trim()
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut commits = Vec::new();
+        for line in stdout.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(sha) = parts.next() else {
+                continue;
+            };
+            let parents = parts.map(str::to_string).collect();
+            commits.push(CommitInfo {
+                sha: sha.to_string(),
+                parents,
+            });
+        }
+        Ok(commits)
+    }
+
+    /// Computes per-file change metadata and line counts for a single commit.
+    ///
+    /// Handles root commits (`parents.is_empty()`), regular single-parent commits, and merge
+    /// commits (`parents.len() >= 2`, using combined diff `--cc` so pre-existing branch commits
+    /// are not summed into the merge commit).
+    pub fn diff_commit_stats(&self, commit_sha: &str, parents: &[String]) -> Result<Vec<DiffFile>> {
+        let resolved_commit = self.resolve_base_rev(commit_sha)?;
+        let mut files = match parents {
+            [] => self.diff_tree_pair_stats(EMPTY_TREE_SHA, &resolved_commit)?,
+            [parent] => {
+                let resolved_parent = self.resolve_base_rev(parent)?;
+                self.diff_tree_pair_stats(&resolved_parent, &resolved_commit)?
+            }
+            _ => {
+                let out = self.run_git(&[
+                    "-c",
+                    "core.quotePath=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "-c",
+                    "diff.noprefix=false",
+                    "diff-tree",
+                    "--cc",
+                    "-p",
+                    "--no-commit-id",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "-U0",
+                    "--end-of-options",
+                    &resolved_commit,
+                    "--",
+                ])?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(NightwatchError::Git(format!(
+                        "git diff-tree --cc failed: {}",
+                        stderr.trim()
+                    )));
+                }
+                parse_combined_diff_files(&out.stdout, parents.len())
+            }
+        };
+
+        files.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.old_path.cmp(&b.old_path))
+        });
+        Ok(files)
+    }
+
+    fn diff_tree_pair_stats(&self, old_rev: &str, new_rev: &str) -> Result<Vec<DiffFile>> {
+        let out = self.run_git(&[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--raw",
+            "--numstat",
+            "-z",
+            "--end-of-options",
+            old_rev,
+            new_rev,
+            "--",
+        ])?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(NightwatchError::Git(format!(
+                "git diff --raw --numstat failed: {}",
+                stderr.trim()
+            )));
+        }
+        parse_raw_and_numstat_z(&out.stdout)
+    }
+
     fn collect_untracked_files(&self, seen_paths: &mut HashSet<String>) -> Result<Vec<DiffFile>> {
         let out = self.run_git(&[
             "-c",
@@ -567,6 +697,107 @@ fn parse_numstat_count(bytes: &[u8]) -> usize {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0)
+}
+
+fn parse_combined_diff_files(bytes: &[u8], n_parents: usize) -> Vec<DiffFile> {
+    if n_parents < 2 || bytes.is_empty() {
+        return Vec::new();
+    }
+
+    let text = String::from_utf8_lossy(bytes);
+    let hunk_marker = "@".repeat(n_parents + 1);
+    let hunk_start_prefix = format!("{hunk_marker} -");
+    let hunk_end_marker = format!(" {hunk_marker}");
+
+    struct PendingCombinedFile {
+        path: String,
+        status: DiffStatus,
+        is_binary: bool,
+        added_lines: usize,
+        removed_lines: usize,
+        saw_lifecycle_change: bool,
+    }
+
+    let flush_file = |pending: Option<PendingCombinedFile>, out: &mut Vec<DiffFile>| {
+        let Some(file) = pending else {
+            return;
+        };
+        if file.is_binary
+            || file.added_lines > 0
+            || file.removed_lines > 0
+            || file.saw_lifecycle_change
+        {
+            out.push(DiffFile {
+                path: file.path,
+                old_path: None,
+                status: file.status,
+                is_binary: file.is_binary,
+                added_lines: file.added_lines,
+                removed_lines: file.removed_lines,
+                hunks: Vec::new(),
+            });
+        }
+    };
+
+    let mut files = Vec::new();
+    let mut current: Option<PendingCombinedFile> = None;
+    let mut in_hunk = false;
+
+    for line in text.lines() {
+        if let Some(raw_path) = line
+            .strip_prefix("diff --cc ")
+            .or_else(|| line.strip_prefix("diff --combined "))
+        {
+            flush_file(current.take(), &mut files);
+            in_hunk = false;
+            current = Some(PendingCombinedFile {
+                path: unescape_git_path(raw_path),
+                status: DiffStatus::Modified,
+                is_binary: false,
+                added_lines: 0,
+                removed_lines: 0,
+                saw_lifecycle_change: false,
+            });
+            continue;
+        }
+
+        let Some(file) = current.as_mut() else {
+            continue;
+        };
+
+        if line.starts_with(&hunk_start_prefix) && line.contains(&hunk_end_marker) {
+            in_hunk = true;
+            continue;
+        }
+
+        if !in_hunk {
+            if line.starts_with("new file mode ") {
+                file.status = DiffStatus::Added;
+                file.saw_lifecycle_change = true;
+            } else if line.starts_with("deleted file mode ") {
+                file.status = DiffStatus::Deleted;
+                file.saw_lifecycle_change = true;
+            } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+                file.is_binary = true;
+            }
+            continue;
+        }
+
+        if file.is_binary {
+            continue;
+        }
+
+        if let Some(prefix) = line.as_bytes().get(..n_parents) {
+            if prefix.iter().all(|&b| b == b'+') {
+                file.added_lines += 1;
+            } else if prefix.iter().all(|&b| b == b'-') {
+                file.removed_lines += 1;
+            }
+        }
+    }
+
+    flush_file(current, &mut files);
+    files
 }
 
 fn attach_patch_hunks(files: &mut [DiffFile], patch_text: &str) {

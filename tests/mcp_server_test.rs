@@ -1006,3 +1006,143 @@ fn cli_scan_since_diffs_from_explicit_revision() {
     assert_eq!(since_report.findings[0].file, "src/since.ts");
     assert_eq!(since_report.findings[0].symbol.as_deref(), Some("leak"));
 }
+
+#[test]
+fn mcp_check_invariants_evaluates_commit_size_per_commit_and_preserves_dispute_matching() {
+    let _data = DataDirGuard::new();
+    let repo_dir = init_git_repo();
+
+    fs::create_dir_all(repo_dir.path().join(".nightwatch")).expect("mkdir .nightwatch");
+    fs::write(
+        repo_dir.path().join(INVARIANTS_REL_PATH),
+        "[commit]\nwarn_lines = 250\nmax_changed_lines = 400\n",
+    )
+    .expect("write invariants");
+    git(repo_dir.path(), &["add", INVARIANTS_REL_PATH]);
+    git(
+        repo_dir.path(),
+        &["commit", "-m", "chore: configure commit caps (#15)"],
+    );
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+    store.start_or_resume(None, Some("#15")).expect("start run");
+
+    // 3 small commits of 200 lines each (cumulative = 600 > 400, each = 200 <= 250).
+    fs::create_dir_all(repo_dir.path().join("src")).expect("mkdir src");
+    for idx in 1..=3 {
+        let code: String = (0..200)
+            .map(|ln| format!("pub const MCP_C{idx}_{ln}: usize = {ln};\n"))
+            .collect();
+        fs::write(repo_dir.path().join(format!("src/c{idx}.rs")), code).expect("write src file");
+        git(repo_dir.path(), &["add", "."]);
+        git(
+            repo_dir.path(),
+            &["commit", "-m", &format!("feat: commit {idx} (#15)")],
+        );
+    }
+
+    // Default `nightwatch_check_invariants({})` (staged_only defaults to false) must NOT block!
+    let ok_resps = run_mcp_lines(
+        &repo,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "nightwatch_check_invariants",
+                "arguments": {}
+            }
+        })],
+    );
+    let (ok_payload, ok_err) = parse_tool_payload(&ok_resps[0]);
+    assert!(!ok_err, "unexpected tool error: {ok_payload}");
+    assert_eq!(ok_payload["staged_only"], false);
+    assert_eq!(
+        ok_payload["blocked"], false,
+        "cumulative valid commits must not block nightwatch_check_invariants: {ok_payload}"
+    );
+    assert_eq!(ok_payload["finding_count"], 0);
+
+    // Stage an oversized commit (450 lines > 400): staged_only=true detects commit-too-large,
+    // agent disputes it via finding_id, commits it, and default check_invariants(staged_only=false)
+    // must keep it suppressed cleanly!
+    let big_code: String = (0..450)
+        .map(|ln| format!("pub const BIG_{ln}: usize = {ln};\n"))
+        .collect();
+    fs::write(repo_dir.path().join("src/big.rs"), big_code).expect("write big.rs");
+    git(repo_dir.path(), &["add", "src/big.rs"]);
+
+    let staged_resps = run_mcp_lines(
+        &repo,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "nightwatch_check_invariants",
+                "arguments": { "staged_only": true }
+            }
+        })],
+    );
+    let (staged_payload, staged_err) = parse_tool_payload(&staged_resps[0]);
+    assert!(!staged_err);
+    assert_eq!(staged_payload["blocked"], true);
+    let commit_finding = staged_payload["findings"]
+        .as_array()
+        .expect("findings array")
+        .iter()
+        .find(|f| f["rule_id"] == "commit-too-large")
+        .expect("commit-too-large finding");
+    let commit_finding_id = commit_finding["id"].as_str().expect("id").to_string();
+
+    let dispute_resps = run_mcp_lines(
+        &repo,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "nightwatch_dispute_finding",
+                "arguments": {
+                    "finding_id": commit_finding_id,
+                    "reason": "Generated lookup table",
+                    "staged_only": true
+                }
+            }
+        })],
+    );
+    let (_, disp_err) = parse_tool_payload(&dispute_resps[0]);
+    assert!(!disp_err);
+
+    git(
+        repo_dir.path(),
+        &["commit", "-m", "feat: generated lookup table (#15)"],
+    );
+
+    let post_commit_resps = run_mcp_lines(
+        &repo,
+        &[json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "nightwatch_check_invariants",
+                "arguments": {}
+            }
+        })],
+    );
+    let (post_payload, post_err) = parse_tool_payload(&post_commit_resps[0]);
+    assert!(!post_err);
+    assert_eq!(
+        post_payload["blocked"], false,
+        "disputed pre-commit commit-too-large must match post-commit per-commit check: {post_payload}"
+    );
+    assert_eq!(
+        post_payload["disputed_suppressions"]
+            .as_array()
+            .expect("disputed_suppressions")
+            .len(),
+        1
+    );
+}

@@ -754,3 +754,373 @@ fn save_briefing_uses_flock_and_skips_unstarted_runs() {
         .expect("start next run");
     assert!(!store.run_dir().join("briefing.md").exists());
 }
+
+#[test]
+fn evaluates_commit_size_per_commit_and_uncommitted_diff_instead_of_cumulatively() {
+    let _data = DataDirGuard::new();
+    let (_tmp, repo_dir) = init_git_repo(Some("multi-commit-size"));
+    let bin = env!("CARGO_BIN_EXE_nightwatch");
+
+    // Configure commit caps + exclude_globs in base_sha:
+    // warn_lines = 250, max_changed_lines = 400, warn_files = 12, max_changed_files = 25
+    fs::create_dir_all(repo_dir.join(".nightwatch")).expect("mkdir .nightwatch");
+    fs::write(
+        repo_dir.join(INVARIANTS_REL_PATH),
+        "[commit]\nwarn_lines = 250\nmax_changed_lines = 400\nwarn_files = 12\nmax_changed_files = 25\nexclude_globs = [\"generated/**\"]\n",
+    )
+    .expect("write invariants");
+    git(&repo_dir, &["add", INVARIANTS_REL_PATH]);
+    git(&repo_dir, &["commit", "-m", "chore: configure caps (#1)"]);
+
+    let repo = GitRepo::open(&repo_dir).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+    store.start_or_resume(None, Some("#7")).expect("start run");
+
+    // Create 3 valid small commits:
+    // Each commit changes 10 small files x 20 lines = 200 lines (<= warn_lines 250, <= warn_files 12).
+    // Cumulatively across the run: 30 files (> max_changed_files 25) and 600 lines (> max_changed_lines 400).
+    // Also include a large excluded file + binary file in commit 1 to verify per-commit exclusions.
+    fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo_dir.join("generated")).expect("mkdir generated");
+    for commit_idx in 1..=3 {
+        for file_idx in 0..10 {
+            let body: String = (0..20)
+                .map(|ln| format!("pub const V_{commit_idx}_{file_idx}_{ln}: usize = {ln};\n"))
+                .collect();
+            fs::write(
+                repo_dir.join(format!("src/mod_{commit_idx}_{file_idx}.rs")),
+                body,
+            )
+            .expect("write small source file");
+        }
+        if commit_idx == 1 {
+            let gen_body: String = (0..600).map(|i| format!("// gen line {i}\n")).collect();
+            fs::write(repo_dir.join("generated/schema.rs"), gen_body)
+                .expect("write generated file");
+            fs::write(
+                repo_dir.join("src/blob.bin"),
+                vec![0u8, 1, 2, 3, 0, 255, 254],
+            )
+            .expect("write binary file");
+        }
+        git(&repo_dir, &["add", "."]);
+        git(
+            &repo_dir,
+            &[
+                "commit",
+                "-m",
+                &format!("feat: small batch {commit_idx} (#7)"),
+            ],
+        );
+    }
+
+    // 1. Cumulative diff is 600+ lines / 32 files, yet neither scan nor briefing may report commit-too-large / commit-size-warn.
+    let scan_ok = run_scan(&repo, &store, false).expect("multi-commit scan");
+    assert!(
+        !scan_ok.blocked,
+        "cumulative diff of valid small commits must not block scan: {:?}",
+        scan_ok.findings
+    );
+    assert!(
+        scan_ok
+            .findings
+            .iter()
+            .all(|f| f.rule_id != "commit-too-large" && f.rule_id != "commit-size-warn"),
+        "cumulative small commits must not emit commit-size findings: {:?}",
+        scan_ok.findings
+    );
+
+    let briefing_ok = build_briefing(&repo, &store).expect("multi-commit briefing");
+    assert!(
+        briefing_ok
+            .hard_violations
+            .iter()
+            .all(|rf| rf.finding.rule_id != "commit-too-large"
+                && rf.finding.rule_id != "commit-size-warn"),
+        "briefing must not falsely emit commit-size violations for cumulative small commits: {:?}",
+        briefing_ok.hard_violations
+    );
+    assert_eq!(briefing_ok.stats.commits_count, 3);
+
+    let cli_scan_out = Command::new(bin)
+        .args(["--repo", repo_dir.to_str().unwrap(), "scan"])
+        .output()
+        .expect("run CLI nightwatch scan");
+    assert!(cli_scan_out.status.success());
+    let cli_scan_stdout = String::from_utf8_lossy(&cli_scan_out.stdout);
+    assert!(
+        !cli_scan_stdout.contains("BLOCKED") && !cli_scan_stdout.contains("commit-too-large"),
+        "CLI scan should not report BLOCKED/commit-too-large: {cli_scan_stdout}"
+    );
+
+    // 2. Clean merge commit of a sub-branch with 2 small commits (200 + 200 = 400 lines) must NOT trigger commit-too-large,
+    //    even though M^1..M would equal 400 lines (and with a 3rd commit = 600 > max_changed_lines 400).
+    let pre_branch_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+    git(&repo_dir, &["checkout", "-b", "feat/sub"]);
+    for sub_idx in 1..=3 {
+        let sub_body: String = (0..180)
+            .map(|ln| format!("pub const SUB_{sub_idx}_{ln}: usize = {ln};\n"))
+            .collect();
+        fs::write(repo_dir.join(format!("src/sub_{sub_idx}.rs")), sub_body)
+            .expect("write sub branch file");
+        git(&repo_dir, &["add", "."]);
+        git(
+            &repo_dir,
+            &["commit", "-m", &format!("feat: sub commit {sub_idx} (#7)")],
+        );
+    }
+    git(&repo_dir, &["checkout", "main"]);
+    git(
+        &repo_dir,
+        &[
+            "merge",
+            "--no-ff",
+            "feat/sub",
+            "-m",
+            "merge: integrate small sub-branch (#7)",
+        ],
+    );
+
+    let after_merge_scan = run_scan(&repo, &store, false).expect("scan after clean merge");
+    assert!(
+        after_merge_scan
+            .findings
+            .iter()
+            .all(|f| f.rule_id != "commit-too-large"),
+        "clean merge of small commits must not falsely trigger commit-too-large: {:?}",
+        after_merge_scan.findings
+    );
+
+    // 3. Detached HEAD with clean history still passes without commit-too-large.
+    git(&repo_dir, &["checkout", "--detach", "HEAD"]);
+    let detached_repo = GitRepo::open(&repo_dir).expect("open detached repo");
+    let detached_report =
+        nightwatch::analyzer::run_scan_since(&detached_repo, &store, Some(&pre_branch_sha), false)
+            .expect("detached HEAD scan");
+    assert!(
+        detached_report
+            .findings
+            .iter()
+            .all(|f| f.rule_id != "commit-too-large"),
+        "detached HEAD scan should not trigger commit-too-large: {:?}",
+        detached_report.findings
+    );
+    git(&repo_dir, &["checkout", "main"]);
+
+    // 4. An oversized uncommitted working-tree diff vs HEAD (> 400 lines) IS flagged when staged_only = false.
+    let uncommitted_body: String = (0..450)
+        .map(|ln| format!("pub const DIRTY_{ln}: usize = {ln};\n"))
+        .collect();
+    fs::write(repo_dir.join("src/uncommitted_big.rs"), uncommitted_body)
+        .expect("write oversized uncommitted file");
+
+    let dirty_scan = run_scan(&repo, &store, false).expect("dirty working-tree scan");
+    assert!(dirty_scan.blocked);
+    assert!(
+        dirty_scan
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "commit-too-large"),
+        "expected oversized uncommitted diff vs HEAD to trigger commit-too-large: {:?}",
+        dirty_scan.findings
+    );
+
+    // Commit the oversized file with `--no-verify` (bypassing pre-commit), leaving working tree clean.
+    // The historical oversized commit in base_sha..HEAD MUST still be caught by scan & briefing!
+    git(&repo_dir, &["add", "src/uncommitted_big.rs"]);
+    git(
+        &repo_dir,
+        &[
+            "commit",
+            "--no-verify",
+            "-m",
+            "feat: oversized bypass commit (#7)",
+        ],
+    );
+
+    let bypass_scan = run_scan(&repo, &store, false).expect("scan with oversized commit");
+    assert!(bypass_scan.blocked);
+    assert!(
+        bypass_scan
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "commit-too-large"),
+        "expected --no-verify oversized commit to be caught by scan: {:?}",
+        bypass_scan.findings
+    );
+
+    let bypass_briefing = build_briefing(&repo, &store).expect("briefing with oversized commit");
+    assert!(
+        bypass_briefing
+            .hard_violations
+            .iter()
+            .any(|rf| rf.finding.rule_id == "commit-too-large"),
+        "expected --no-verify oversized commit in briefing hard_violations: {:?}",
+        bypass_briefing.hard_violations
+    );
+
+    // 5. Add a warn-sized commit (300 lines > warn_lines 250, <= max_changed_lines 400),
+    //    a second oversized commit (450 lines), AND an oversized uncommitted working tree (420 lines):
+    //    findings must deduplicate cleanly per rule_id without duplicate Finding.ids.
+    let warn_body: String = (0..300)
+        .map(|ln| format!("pub const WARN_{ln}: usize = {ln};\n"))
+        .collect();
+    fs::write(repo_dir.join("src/warn_commit.rs"), warn_body).expect("write warn_commit.rs");
+    git(&repo_dir, &["add", "src/warn_commit.rs"]);
+    git(
+        &repo_dir,
+        &[
+            "commit",
+            "--no-verify",
+            "-m",
+            "feat: warn-sized commit (#7)",
+        ],
+    );
+
+    let extra_big_body: String = (0..420)
+        .map(|ln| format!("pub const DIRTY2_{ln}: usize = {ln};\n"))
+        .collect();
+    fs::write(repo_dir.join("src/dirty_extra.rs"), extra_big_body).expect("write dirty_extra.rs");
+
+    let multi_scan = run_scan(&repo, &store, false).expect("multi offending scan");
+    let too_large_findings: Vec<_> = multi_scan
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "commit-too-large")
+        .collect();
+    let warn_findings: Vec<_> = multi_scan
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "commit-size-warn")
+        .collect();
+    assert_eq!(too_large_findings.len(), 1);
+    assert_eq!(warn_findings.len(), 1);
+    assert!(too_large_findings[0].message.contains("2 commits/diffs"));
+    assert!(too_large_findings[0]
+        .message
+        .contains("Uncommitted working tree"));
+
+    // Clean working tree and verify an evil merge commit adding 450 brand-new lines IS caught,
+    // while excluded/binary files inside the merge commit are still ignored.
+    fs::remove_file(repo_dir.join("src/dirty_extra.rs")).expect("remove dirty_extra.rs");
+    git(&repo_dir, &["checkout", "-b", "feat/evil-merge"]);
+    fs::write(repo_dir.join("src/side.rs"), "pub const SIDE: usize = 1;\n").expect("write side");
+    git(&repo_dir, &["add", "src/side.rs"]);
+    git(&repo_dir, &["commit", "-m", "feat: side change (#7)"]);
+    git(&repo_dir, &["checkout", "main"]);
+    fs::write(
+        repo_dir.join("src/main_side.rs"),
+        "pub const MAIN_S: usize = 2;\n",
+    )
+    .expect("write main_side");
+    git(&repo_dir, &["add", "src/main_side.rs"]);
+    git(&repo_dir, &["commit", "-m", "feat: main side (#7)"]);
+    git(
+        &repo_dir,
+        &["merge", "--no-commit", "--no-ff", "feat/evil-merge"],
+    );
+    let evil_body: String = (0..450)
+        .map(|ln| format!("pub const EVIL_{ln}: usize = {ln};\n"))
+        .collect();
+    fs::write(repo_dir.join("src/evil_merge.rs"), evil_body).expect("write evil_merge.rs");
+    git(&repo_dir, &["add", "src/evil_merge.rs"]);
+    git(&repo_dir, &["commit", "-m", "merge: evil merge (#7)"]);
+
+    let evil_merge_scan = run_scan(&repo, &store, false).expect("evil merge scan");
+    let evil_finding = evil_merge_scan
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "commit-too-large")
+        .expect("expected evil merge commit to be flagged");
+    assert!(evil_finding.message.contains("2 commits/diffs"));
+}
+
+#[test]
+fn handles_unborn_and_root_commits_for_per_commit_size_checks() {
+    let _data = DataDirGuard::new();
+    let tmp = TempDir::new().expect("create temp dir");
+    let repo_dir = tmp.path().join("unborn-root-size");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    git(&repo_dir, &["init", "-b", "main"]);
+    git(&repo_dir, &["config", "user.name", "Nightwatch Test"]);
+    git(
+        &repo_dir,
+        &["config", "user.email", "test@nightwatch.local"],
+    );
+
+    let repo = GitRepo::open(&repo_dir).expect("open unborn repo");
+    let store = RunStore::open(&repo).expect("open store");
+    store
+        .start_or_resume(None, Some("#9"))
+        .expect("start run on unborn repo");
+
+    // Before any commit exists (unborn repo), an oversized working tree is flagged, while a small one passes.
+    let big_unborn: String = (0..900)
+        .map(|ln| format!("pub const UNBORN_BIG_{ln}: usize = {ln};\n"))
+        .collect();
+    fs::write(repo_dir.join("unborn_big.rs"), big_unborn).expect("write unborn_big.rs");
+    let unborn_dirty = run_scan(&repo, &store, false).expect("unborn dirty scan");
+    assert!(unborn_dirty
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "commit-too-large"));
+    fs::remove_file(repo_dir.join("unborn_big.rs")).expect("remove unborn_big.rs");
+
+    // Create 3 commits starting from unborn root commit (3 x 350 lines = 1050 > default 800 max_changed_lines).
+    // Each commit is <= 400 warn_lines so no commit-size-warn or commit-too-large should fire.
+    for idx in 1..=3 {
+        let content: String = (0..350)
+            .map(|ln| format!("pub const ROOT_{idx}_{ln}: usize = {ln};\n"))
+            .collect();
+        fs::write(repo_dir.join(format!("part_{idx}.rs")), content).expect("write part");
+        git(&repo_dir, &["add", "."]);
+        git(
+            &repo_dir,
+            &["commit", "-m", &format!("feat: root part {idx} (#9)")],
+        );
+    }
+
+    let ok_scan = run_scan(&repo, &store, false).expect("scan from EMPTY_TREE_SHA");
+    assert!(
+        !ok_scan.blocked,
+        "3 x 350-line commits from root must not trigger commit-too-large: {:?}",
+        ok_scan.findings
+    );
+
+    // Now test an actual oversized root commit (900 lines > 800) in a fresh unborn repo.
+    let tmp2 = TempDir::new().expect("create temp dir 2");
+    let repo_dir2 = tmp2.path().join("oversized-root");
+    fs::create_dir_all(&repo_dir2).expect("mkdir repo2");
+    git(&repo_dir2, &["init", "-b", "main"]);
+    git(&repo_dir2, &["config", "user.name", "Nightwatch Test"]);
+    git(
+        &repo_dir2,
+        &["config", "user.email", "test@nightwatch.local"],
+    );
+
+    let repo2 = GitRepo::open(&repo_dir2).expect("open unborn repo2");
+    let store2 = RunStore::open(&repo2).expect("open store2");
+    store2
+        .start_or_resume(None, Some("#10"))
+        .expect("start run on unborn repo2");
+
+    let big_root: String = (0..900)
+        .map(|ln| format!("pub const BIG_ROOT_{ln}: usize = {ln};\n"))
+        .collect();
+    fs::write(repo_dir2.join("big_root.rs"), big_root).expect("write big_root.rs");
+    git(&repo_dir2, &["add", "big_root.rs"]);
+    git(
+        &repo_dir2,
+        &["commit", "--no-verify", "-m", "feat: oversized root (#10)"],
+    );
+
+    let root_briefing = build_briefing(&repo2, &store2).expect("briefing with oversized root");
+    assert!(
+        root_briefing
+            .hard_violations
+            .iter()
+            .any(|rf| rf.finding.rule_id == "commit-too-large"),
+        "expected oversized root commit to trigger commit-too-large: {:?}",
+        root_briefing.hard_violations
+    );
+}

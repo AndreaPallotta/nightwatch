@@ -10,7 +10,7 @@ use crate::adapter::{
     AdapterRegistry, DetectedDefault, ExportSymbol, FileAnalysisContext, FunctionFingerprint,
 };
 use crate::baseline::run_baseline_guards;
-use crate::commit_guard::check_commit_size;
+use crate::commit_guard::{check_commit_size, check_scoped_commit_sizes};
 use crate::config::{InvariantsConfig, INVARIANTS_REL_PATH};
 use crate::git::{DiffFile, DiffStatus, GitRepo};
 use crate::model::{DisputeEntry, Finding, FindingCategory, NightwatchError, Result, Severity};
@@ -74,7 +74,13 @@ pub(crate) fn run_scan_with_ledger(
     let diff_files = repo.diff_since(&base_sha, staged_only)?;
 
     let mut raw_findings = run_baseline_guards(repo, &config, &diff_files);
-    raw_findings.extend(check_commit_size(&config, &diff_files));
+    raw_findings.extend(evaluate_commit_size_findings(
+        repo,
+        &config,
+        &base_sha,
+        &diff_files,
+        staged_only,
+    )?);
 
     let registry = AdapterRegistry::default_v1();
     let mut detected_defaults = Vec::new();
@@ -179,6 +185,44 @@ pub(crate) fn run_scan_with_ledger(
         exports,
         diff_files,
     })
+}
+
+fn evaluate_commit_size_findings(
+    repo: &GitRepo,
+    config: &InvariantsConfig,
+    base_sha: &str,
+    diff_files: &[DiffFile],
+    staged_only: bool,
+) -> Result<Vec<Finding>> {
+    if staged_only || repo.is_unborn() {
+        return Ok(check_commit_size(config, diff_files));
+    }
+
+    let head_sha = repo.head_sha()?;
+    if base_sha == head_sha {
+        return Ok(check_commit_size(config, diff_files));
+    }
+
+    let commits = repo.commits_since(base_sha)?;
+    let mut scoped_diffs: Vec<(String, Vec<DiffFile>)> = Vec::with_capacity(commits.len() + 1);
+    for commit in commits {
+        let per_commit_diff = repo.diff_commit_stats(&commit.sha, &commit.parents)?;
+        if !per_commit_diff.is_empty() {
+            let short_sha: String = commit.sha.chars().take(7).collect();
+            scoped_diffs.push((format!("Commit {short_sha}"), per_commit_diff));
+        }
+    }
+
+    let uncommitted_diff = repo.diff_since(&head_sha, false)?;
+    if !uncommitted_diff.is_empty() {
+        scoped_diffs.push(("Uncommitted working tree".to_string(), uncommitted_diff));
+    }
+
+    let scope_refs: Vec<(&str, &[DiffFile])> = scoped_diffs
+        .iter()
+        .map(|(label, files)| (label.as_str(), files.as_slice()))
+        .collect();
+    Ok(check_scoped_commit_sizes(config, &scope_refs))
 }
 
 /// Returns `true` when `finding` matches an exact `(rule_id, file, symbol)` entry in `config.allowlist`.
