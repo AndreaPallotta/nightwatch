@@ -115,9 +115,10 @@ nightwatch resolve \
 - `--reject <ID> --instruction "..."` writes a concise, actionable `fix-plan.md` inside the run directory (or `--fix-out <PATH>`) ready to hand back to Claude Code or `agy`.
 - `--close` closes the active run cleanly.
 
-Commit `.nightwatch/invariants.toml` when decisions or allowlists were updated so future runs automatically surface them from `base_sha`:
+Review `git diff .nightwatch/invariants.toml` to verify only intended decisions/allowlists changed, then commit `.nightwatch/invariants.toml` so future runs automatically surface them from `base_sha`:
 
 ```bash
+git diff .nightwatch/invariants.toml
 git add .nightwatch/invariants.toml
 git commit --no-verify -m "chore: lock post-run nightwatch decisions (#12)"
 ```

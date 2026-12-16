@@ -299,7 +299,7 @@ fn run_cli() -> Result<ExitCode> {
                 }
                 if let Some(invariants_path) = &summary.invariants_path {
                     println!(
-                        "Commit {} so future runs load updated invariants from base_sha.",
+                        "Review `git diff {INVARIANTS_REL_PATH}` and commit {} so future runs load updated invariants from base_sha.",
                         invariants_path.display()
                     );
                 }

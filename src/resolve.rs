@@ -81,10 +81,12 @@ impl ResolvedItem {
             Self::Dispute(d) => Some((d.rule_id.clone(), d.file.clone(), d.symbol.clone())),
             Self::Finding(f) => Some((f.rule_id.clone(), f.file.clone(), f.symbol.clone())),
             Self::Assumption(a) if a.source == AssumptionSource::Undisclosed => {
-                let file = a
-                    .file
-                    .clone()
-                    .or_else(|| a.files_and_lines.first().cloned())?;
+                let file = a.file.clone().or_else(|| {
+                    a.files_and_lines
+                        .first()
+                        .map(|entry| strip_trailing_line_suffix(entry))
+                        .filter(|path| !path.is_empty())
+                })?;
                 Some(("undisclosed-assumption".to_string(), file, a.symbol.clone()))
             }
             Self::Question(_) | Self::Assumption(_) => None,
@@ -318,7 +320,19 @@ pub fn apply_resolutions_with_fix_out(
         }
     }
 
-    let invariants_path = if !approved_decisions.is_empty() || !allowlisted_entries.is_empty() {
+    let wants_invariants_update = !approved_decisions.is_empty() || !allowlisted_entries.is_empty();
+    if wants_invariants_update
+        && briefing
+            .hard_violations
+            .iter()
+            .any(|rf| rf.finding.rule_id == "invariant-tamper")
+    {
+        return Err(NightwatchError::Config(format!(
+            "Refusing to update '{INVARIANTS_REL_PATH}' while an active 'invariant-tamper' finding exists; inspect with `git diff {INVARIANTS_REL_PATH}` and revert unauthorized edits (`git checkout -- {INVARIANTS_REL_PATH}`) before locking decisions or allowlists"
+        )));
+    }
+
+    let invariants_path = if wants_invariants_update {
         Some(update_invariants_file(
             repo.repo_root(),
             &approved_decisions,
@@ -404,52 +418,112 @@ fn resolve_item_by_id(
     Ok(None)
 }
 
+fn strip_trailing_line_suffix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((path_part, suffix)) = trimmed.rsplit_once(':') {
+        if !path_part.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())
+        {
+            return path_part.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+#[derive(Serialize)]
+struct DecisionsAppend<'a> {
+    decisions: &'a [DecisionRecord],
+}
+
+#[derive(Serialize)]
+struct AllowlistAppend<'a> {
+    allowlist: &'a [AllowlistEntry],
+}
+
 fn update_invariants_file(
     repo_root: &Path,
     new_decisions: &[DecisionRecord],
     new_allowlist: &[AllowlistEntry],
 ) -> Result<PathBuf> {
     let target = repo_root.join(INVARIANTS_REL_PATH);
-    let raw = if target.exists() {
+    let existed = target.exists();
+    let raw = if existed {
         fs::read_to_string(&target)?
     } else {
         InvariantsConfig::default_toml_template().to_string()
     };
 
-    let mut config: InvariantsConfig = toml::from_str(&raw)?;
+    let existing_config: InvariantsConfig = toml::from_str(&raw)?;
 
+    let mut decisions_to_append: Vec<DecisionRecord> = Vec::new();
     for decision in new_decisions {
-        if let Some(existing) = config.decisions.iter_mut().find(|d| d.id == decision.id) {
-            *existing = decision.clone();
+        if existing_config
+            .decisions
+            .iter()
+            .any(|d| d.id == decision.id)
+        {
+            continue;
+        }
+        if let Some(pending) = decisions_to_append.iter_mut().find(|d| d.id == decision.id) {
+            *pending = decision.clone();
         } else {
-            config.decisions.push(decision.clone());
+            decisions_to_append.push(decision.clone());
         }
     }
 
+    let mut allowlist_to_append: Vec<AllowlistEntry> = Vec::new();
     for entry in new_allowlist {
-        if let Some(existing) = config.allowlist.iter_mut().find(|e| {
+        let already_present = existing_config.allowlist.iter().any(|e| {
+            e.rule_id == entry.rule_id && e.file == entry.file && e.symbol == entry.symbol
+        });
+        if already_present {
+            continue;
+        }
+        if let Some(pending) = allowlist_to_append.iter_mut().find(|e| {
             e.rule_id == entry.rule_id && e.file == entry.file && e.symbol == entry.symbol
         }) {
-            existing.reason = entry.reason.clone();
+            pending.reason = entry.reason.clone();
         } else {
-            config.allowlist.push(entry.clone());
+            allowlist_to_append.push(entry.clone());
         }
     }
 
-    let body = toml::to_string_pretty(&config)?;
-    let mut rendered = String::with_capacity(body.len() + 128);
-    rendered.push_str("# Nightwatch Invariants Configuration\n");
-    rendered.push_str("# Commit this file to Git. Analyzers always load it from base_sha.\n\n");
-    rendered.push_str(&body);
-    if !rendered.ends_with('\n') {
-        rendered.push('\n');
+    let mut rendered = raw;
+    if !decisions_to_append.is_empty() {
+        let block = toml::to_string_pretty(&DecisionsAppend {
+            decisions: &decisions_to_append,
+        })?;
+        append_toml_block(&mut rendered, &block);
     }
 
-    // Verify the serialized TOML round-trips cleanly back into InvariantsConfig before touching disk.
+    if !allowlist_to_append.is_empty() {
+        let block = toml::to_string_pretty(&AllowlistAppend {
+            allowlist: &allowlist_to_append,
+        })?;
+        append_toml_block(&mut rendered, &block);
+    }
+
+    // Verify the combined TOML parses cleanly back into InvariantsConfig before touching disk.
     let _: InvariantsConfig = toml::from_str(&rendered)?;
 
-    write_atomic_file(&target, rendered.as_bytes())?;
+    if !existed || !decisions_to_append.is_empty() || !allowlist_to_append.is_empty() {
+        write_atomic_file(&target, rendered.as_bytes())?;
+    }
     Ok(target)
+}
+
+fn append_toml_block(dest: &mut String, block: &str) {
+    if !dest.is_empty() {
+        if !dest.ends_with('\n') {
+            dest.push('\n');
+        }
+        if !dest.ends_with("\n\n") {
+            dest.push('\n');
+        }
+    }
+    dest.push_str(block.trim_start_matches('\n'));
+    if !dest.ends_with('\n') {
+        dest.push('\n');
+    }
 }
 
 fn render_fix_plan(briefing: &Briefing, rejected: &[RejectedItem]) -> String {
@@ -591,7 +665,8 @@ mod tests {
         let briefing = build_briefing(&repo, &store).expect("briefing");
         let f_id = briefing.hard_violations[0].finding.id.clone();
 
-        // First call creates .nightwatch/invariants.toml from template and records entries.
+        // First call creates .nightwatch/invariants.toml from template, preserving comments
+        // and deduplicating repeated entries within the same batch.
         let s1 = apply_resolutions(
             &repo_dir,
             store.run_dir(),
@@ -603,44 +678,106 @@ mod tests {
                     },
                 ),
                 (
+                    q.id.clone(),
+                    ResolutionAction::ApproveLock {
+                        note: "Final rationale".to_string(),
+                    },
+                ),
+                (
                     f_id.clone(),
                     ResolutionAction::DismissAllowlist {
                         reason: "Initial reason".to_string(),
                     },
                 ),
+                (
+                    f_id.clone(),
+                    ResolutionAction::DismissAllowlist {
+                        reason: "Final allowlist reason".to_string(),
+                    },
+                ),
             ],
         )
         .expect("first apply_resolutions");
-        assert_eq!(s1.approved_decisions.len(), 1);
-        assert_eq!(s1.allowlisted_entries.len(), 1);
+        assert_eq!(s1.approved_decisions.len(), 2);
+        assert_eq!(s1.allowlisted_entries.len(), 2);
 
-        // Second call updates in place rather than duplicating.
+        let raw1 = fs::read_to_string(repo_dir.join(INVARIANTS_REL_PATH)).expect("read toml");
+        assert!(
+            raw1.contains("# pattern = \"[A-Z]{2,10}-\\\\d+\""),
+            "expected template comments to be preserved:\n{raw1}"
+        );
+        let cfg1: InvariantsConfig = toml::from_str(&raw1).expect("parse toml");
+        assert_eq!(cfg1.decisions.len(), 1);
+        assert_eq!(cfg1.decisions[0].rationale, "Final rationale");
+        assert_eq!(cfg1.allowlist.len(), 1);
+        assert_eq!(cfg1.allowlist[0].reason, "Final allowlist reason");
+
+        // Commit .nightwatch/invariants.toml and start a fresh run; re-locking the same decision
+        // ID does not append a duplicate [[decisions]] block and preserves comments.
+        git(&repo_dir, &["add", INVARIANTS_REL_PATH]);
+        git(&repo_dir, &["commit", "-m", "chore: lock invariants (#1)"]);
+        store.close_active().expect("close first run");
+        store
+            .start_or_resume(None, Some("#2"))
+            .expect("start second run");
+        store.append_question(&q).expect("re-log same question");
+
         let _s2 = apply_resolutions(
             &repo_dir,
             store.run_dir(),
-            &[
-                (
-                    q.id.clone(),
-                    ResolutionAction::ApproveLock {
-                        note: "Updated rationale".to_string(),
-                    },
-                ),
-                (
-                    f_id,
-                    ResolutionAction::DismissAllowlist {
-                        reason: "Updated allowlist reason".to_string(),
-                    },
-                ),
-            ],
+            &[(
+                q.id.clone(),
+                ResolutionAction::ApproveLock {
+                    note: "Duplicate attempt".to_string(),
+                },
+            )],
         )
         .expect("second apply_resolutions");
 
-        let raw = fs::read_to_string(repo_dir.join(INVARIANTS_REL_PATH)).expect("read toml");
-        let cfg: InvariantsConfig = toml::from_str(&raw).expect("parse toml");
-        assert_eq!(cfg.decisions.len(), 1);
-        assert_eq!(cfg.decisions[0].rationale, "Updated rationale");
-        assert_eq!(cfg.allowlist.len(), 1);
-        assert_eq!(cfg.allowlist[0].reason, "Updated allowlist reason");
+        let raw2 = fs::read_to_string(repo_dir.join(INVARIANTS_REL_PATH)).expect("read toml 2");
+        let cfg2: InvariantsConfig = toml::from_str(&raw2).expect("parse toml 2");
+        assert_eq!(cfg2.decisions.len(), 1);
+        assert_eq!(cfg2.decisions[0].rationale, "Final rationale");
+        assert_eq!(cfg2.allowlist.len(), 1);
+        assert_eq!(raw2, raw1);
+    }
+
+    #[test]
+    fn allowlist_triple_strips_line_suffix_on_undisclosed_assumption_fallback() {
+        let item = ResolvedItem::Assumption(BriefingAssumption {
+            id: "nw-1234567890ab".to_string(),
+            source: AssumptionSource::Undisclosed,
+            undisclosed: true,
+            category: "undisclosed".to_string(),
+            summary: "JWT expiry default".to_string(),
+            files_and_lines: vec!["src/auth/jwt.ts:42".to_string()],
+            file: None,
+            line: Some(42),
+            symbol: Some("JWT_EXPIRY".to_string()),
+            default_chosen: None,
+            risk: None,
+        });
+
+        let triple = item
+            .allowlist_triple()
+            .expect("expected allowlist triple for undisclosed assumption");
+        assert_eq!(
+            triple,
+            (
+                "undisclosed-assumption".to_string(),
+                "src/auth/jwt.ts".to_string(),
+                Some("JWT_EXPIRY".to_string())
+            )
+        );
+        assert_eq!(
+            strip_trailing_line_suffix("src/a:b/file.ts:108"),
+            "src/a:b/file.ts"
+        );
+        assert_eq!(
+            strip_trailing_line_suffix("src/a:b/file.ts"),
+            "src/a:b/file.ts"
+        );
+        assert_eq!(strip_trailing_line_suffix("src/plain.ts"), "src/plain.ts");
     }
 
     #[test]

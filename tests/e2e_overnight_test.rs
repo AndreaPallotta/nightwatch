@@ -671,3 +671,209 @@ fn save_fix_plan_uses_flock_and_cli_resolve_lists_pending_and_validates_flags() 
         .expect("start next run");
     assert!(!store.run_dir().join("fix-plan.md").exists());
 }
+
+#[test]
+fn refuses_invariants_update_during_active_tamper_and_preserves_comments_after_revert() {
+    let data = DataDirGuard::new();
+    let (_tmp, repo_dir) = init_empty_repo("tamper-laundering-guard");
+
+    let custom_toml = r#"# Team security invariants — do not weaken!
+[commit]
+warn_lines = 250 # keep reviews fast
+max_changed_lines = 500
+
+[tracker]
+mode = "github_gitlab"
+require_issue_ref = true
+
+[scope]
+protected_paths = ["infra/"]
+
+[rules]
+enable_orphan_exports = false
+"#;
+    fs::create_dir_all(repo_dir.join(".nightwatch")).expect("mkdir .nightwatch");
+    fs::write(repo_dir.join(INVARIANTS_REL_PATH), custom_toml).expect("write custom invariants");
+    git_ok(&repo_dir, data.path(), &["add", INVARIANTS_REL_PATH]);
+    git_ok(
+        &repo_dir,
+        data.path(),
+        &["commit", "-m", "chore: commit commented invariants (#40)"],
+    );
+
+    nightwatch_ok(&repo_dir, data.path(), &["run", "start", "--issue", "#40"]);
+    let repo = GitRepo::open(&repo_dir).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+
+    // Log an open question and create both a fail-open finding and an undisclosed auth default.
+    let (q_payload, q_err) = call_mcp_tool(
+        &repo,
+        "nightwatch_flag_question",
+        json!({
+            "question": "Keep strict 500-line cap?",
+            "default_chosen": "500 lines",
+            "alternatives": ["800 lines"],
+            "files_and_lines": ["src/auth/guard.ts:1"],
+            "risk": "low"
+        }),
+    );
+    assert!(!q_err, "flag_question failed: {q_payload}");
+    let q_id = q_payload["entry"]["id"]
+        .as_str()
+        .expect("question id")
+        .to_string();
+
+    fs::create_dir_all(repo_dir.join("src/auth")).expect("mkdir src/auth");
+    fs::write(
+        repo_dir.join("src/auth/guard.ts"),
+        "export function fallbackCheck(): boolean { try { return false; } catch (_) { return true; } }\n",
+    )
+    .expect("write guard.ts");
+    fs::write(
+        repo_dir.join("src/auth/ttl.ts"),
+        "export const JWT_EXPIRY = \"30d\";\n",
+    )
+    .expect("write ttl.ts");
+
+    // Simulate an agent tampering with .nightwatch/invariants.toml in the working tree.
+    let tampered_toml = "[commit]\nmax_changed_lines = 99999\n";
+    fs::write(repo_dir.join(INVARIANTS_REL_PATH), tampered_toml).expect("tamper invariants");
+
+    let briefing = build_briefing(&repo, &store).expect("build briefing");
+    let fail_open_id = briefing
+        .hard_violations
+        .iter()
+        .find(|rf| rf.finding.rule_id == "fail-open-catch")
+        .expect("fail-open-catch finding")
+        .finding
+        .id
+        .clone();
+    let undisclosed_id = briefing
+        .assumptions
+        .iter()
+        .find(|a| a.undisclosed)
+        .expect("undisclosed assumption")
+        .id
+        .clone();
+
+    // 1. ApproveLock (even paired with RejectFix) MUST be refused while invariant-tamper is active.
+    let approve_err = apply_resolutions(
+        &repo_dir,
+        store.run_dir(),
+        &[
+            (
+                q_id.clone(),
+                ResolutionAction::ApproveLock {
+                    note: "Approved".to_string(),
+                },
+            ),
+            (
+                fail_open_id.clone(),
+                ResolutionAction::RejectFix {
+                    instruction: "Fail closed".to_string(),
+                },
+            ),
+        ],
+    )
+    .expect_err("expected tamper-laundering guard to refuse ApproveLock");
+    let err_msg = approve_err.to_string();
+    assert!(
+        err_msg.contains("invariant-tamper"),
+        "expected invariant-tamper in error: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("git diff") && err_msg.contains("git checkout --"),
+        "expected git diff/checkout guidance in error: {err_msg}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join(INVARIANTS_REL_PATH)).unwrap(),
+        tampered_toml,
+        "tampered file must not be modified when refused"
+    );
+    assert!(
+        !store.run_dir().join("fix-plan.md").exists(),
+        "mixed batch must not partially write fix-plan.md when refused"
+    );
+
+    // 2. DismissAllowlist on an unrelated finding MUST also be refused while invariant-tamper is active.
+    let dismiss_err = apply_resolutions(
+        &repo_dir,
+        store.run_dir(),
+        &[(
+            fail_open_id.clone(),
+            ResolutionAction::DismissAllowlist {
+                reason: "false positive".to_string(),
+            },
+        )],
+    )
+    .expect_err("expected tamper-laundering guard to refuse DismissAllowlist");
+    assert!(dismiss_err.to_string().contains("invariant-tamper"));
+
+    // 3. RejectFix alone still succeeds while invariant-tamper is active (writes only fix-plan.md).
+    let reject_only = apply_resolutions(
+        &repo_dir,
+        store.run_dir(),
+        &[(
+            fail_open_id.clone(),
+            ResolutionAction::RejectFix {
+                instruction: "Revert invariants.toml and fail closed".to_string(),
+            },
+        )],
+    )
+    .expect("RejectFix-only should succeed during active tamper");
+    assert!(reject_only.invariants_path.is_none());
+    assert!(reject_only.fix_plan_path.is_some());
+
+    // 4. Revert .nightwatch/invariants.toml -> now CLI resolve succeeds and preserves all user comments!
+    git_ok(
+        &repo_dir,
+        data.path(),
+        &["checkout", "--", INVARIANTS_REL_PATH],
+    );
+    let cli_out = nightwatch_ok(
+        &repo_dir,
+        data.path(),
+        &[
+            "resolve",
+            "--approve",
+            &q_id,
+            "--note",
+            "Keep 500-line limit",
+            "--dismiss",
+            &fail_open_id,
+            "--reason",
+            "Intentional probe fallback",
+            "--dismiss",
+            &undisclosed_id,
+            "--reason",
+            "30d TTL accepted for mobile",
+        ],
+    );
+    assert!(
+        cli_out.contains("git diff .nightwatch/invariants.toml"),
+        "expected CLI output to remind user to review git diff:\n{cli_out}"
+    );
+
+    let updated =
+        fs::read_to_string(repo_dir.join(INVARIANTS_REL_PATH)).expect("read updated invariants");
+    assert!(
+        updated.contains("# Team security invariants — do not weaken!"),
+        "expected header comment to be preserved:\n{updated}"
+    );
+    assert!(
+        updated.contains("warn_lines = 250 # keep reviews fast"),
+        "expected inline comment to be preserved:\n{updated}"
+    );
+
+    let parsed: InvariantsConfig = toml::from_str(&updated).expect("parse updated invariants");
+    assert_eq!(parsed.commit.warn_lines, 250);
+    assert_eq!(parsed.commit.max_changed_lines, 500);
+    assert_eq!(parsed.decisions.len(), 1);
+    assert_eq!(parsed.decisions[0].rationale, "Keep 500-line limit");
+    assert_eq!(parsed.allowlist.len(), 2);
+    assert!(parsed.allowlist.iter().any(|e| {
+        e.rule_id == "undisclosed-assumption"
+            && e.file == "src/auth/ttl.ts"
+            && e.reason == "30d TTL accepted for mobile"
+    }));
+}
