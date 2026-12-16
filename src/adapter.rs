@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::cpp::CppAdapter;
 use crate::adapters::rust_lang::RustAdapter;
 use crate::adapters::typescript::TypeScriptAdapter;
 use crate::config::InvariantsConfig;
@@ -137,8 +138,10 @@ impl AdapterRegistry {
         registry
     }
 
-    /// Builds the default v2 adapter registry.
+    /// Builds the default v2 adapter registry (TS/JS, Rust, C/C++).
     pub fn default_v2() -> Self {
-        Self::default_v1()
+        let mut registry = Self::default_v1();
+        registry.register(Box::new(CppAdapter));
+        registry
     }
 }
