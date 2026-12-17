@@ -150,7 +150,7 @@ fn collect_tree_mutants(
         }
 
         let slice = &source[node.start_byte()..node.end_byte()];
-        let replacement = match node.parent() {
+        let op_replacement = match node.parent() {
             Some(parent) if parent.kind() == "binary_expression" => {
                 let is_op = parent
                     .child_by_field_name("operator")
@@ -162,11 +162,12 @@ fn collect_tree_mutants(
                     None
                 }
             }
-            _ => match node.kind() {
-                "boolean_literal" | "true" | "false" => mutate_boolean(slice),
-                _ => None,
-            },
+            _ => None,
         };
+        let replacement = op_replacement.or_else(|| match node.kind() {
+            "boolean_literal" | "true" | "false" => mutate_boolean(slice),
+            _ => None,
+        });
 
         if let Some((original, mutated)) = replacement {
             let symbol = enclosing_symbol(node, source).map(|sym| format!("{sym}:L{line}"));

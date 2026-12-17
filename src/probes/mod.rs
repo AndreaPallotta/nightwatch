@@ -198,7 +198,7 @@ pub fn run_probes(
         if let Some(cached) = ledger.probe_results.iter().rev().find(|entry| {
             entry.tree_hash == tree_hash
                 && entry.command == test_command
-                && (!run_mutation || entry.mutants_tested > 0 || !entry.passed)
+                && entry.mutation_enabled == run_mutation
         }) {
             return Ok(Some(ProbeReport {
                 tree_hash: cached.tree_hash.clone(),
@@ -242,6 +242,7 @@ pub fn run_probes(
                 duration_ms,
                 0,
                 0,
+                run_mutation,
                 vec![finding],
             );
         }
@@ -265,6 +266,7 @@ pub fn run_probes(
             duration_ms,
             0,
             0,
+            run_mutation,
             vec![finding],
         );
     }
@@ -330,6 +332,7 @@ pub fn run_probes(
         duration_ms,
         mutants_tested,
         mutants_killed,
+        run_mutation,
         findings,
     )
 }
@@ -343,6 +346,7 @@ fn finish_probe_run(
     duration_ms: u64,
     mutants_tested: usize,
     mutants_killed: usize,
+    mutation_enabled: bool,
     findings: Vec<Finding>,
 ) -> Result<Option<ProbeReport>> {
     let entry = ProbeRunEntry {
@@ -353,6 +357,7 @@ fn finish_probe_run(
         findings: findings.clone(),
         mutants_tested,
         mutants_killed,
+        mutation_enabled,
         created_at: Utc::now().to_rfc3339(),
     };
     let _ = store.append_probe_result_if_active(&entry)?;
@@ -465,49 +470,97 @@ fn git_index_blob(repo: &GitRepo, rel_path: &str) -> Result<Vec<u8>> {
 
 fn hydrate_worktree(repo: &GitRepo, wt_path: &Path, staged: bool) -> Result<()> {
     if staged {
-        for entry in collect_staged_entries(repo)? {
+        let entries = collect_staged_entries(repo)?;
+        for entry in entries.iter().filter(|e| e.deleted) {
+            remove_worktree_target(&wt_path.join(&entry.path));
+        }
+        #[cfg(unix)]
+        let exec_paths = collect_staged_executable_paths(repo)?;
+        for entry in entries.iter().filter(|e| !e.deleted) {
             let target = wt_path.join(&entry.path);
-            if entry.deleted {
-                if target.exists() {
-                    let _ = fs::remove_file(&target);
-                }
-            } else {
-                let bytes = git_index_blob(repo, &entry.path)?;
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&target, bytes)?;
+            let bytes = git_index_blob(repo, &entry.path)?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if target.is_dir() {
+                let _ = fs::remove_dir_all(&target);
+            }
+            fs::write(&target, bytes)?;
+            #[cfg(unix)]
+            if exec_paths.contains(&entry.path) {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
             }
         }
         return Ok(());
     }
 
     let head_sha = repo.head_or_empty_tree_sha()?;
-    for diff in repo.diff_since(&head_sha, false)? {
+    let diffs = repo.diff_since(&head_sha, false)?;
+    for diff in &diffs {
         if diff.status == DiffStatus::Renamed {
             if let Some(old_path) = &diff.old_path {
-                let old_target = wt_path.join(old_path);
-                if old_target.exists() {
-                    let _ = fs::remove_file(&old_target);
-                }
+                remove_worktree_target(&wt_path.join(old_path));
             }
+        } else if diff.status == DiffStatus::Deleted {
+            remove_worktree_target(&wt_path.join(&diff.path));
         }
-        let target = wt_path.join(&diff.path);
+    }
+    for diff in &diffs {
         if diff.status == DiffStatus::Deleted {
-            if target.exists() {
-                let _ = fs::remove_file(&target);
-            }
             continue;
         }
+        let target = wt_path.join(&diff.path);
         let src = repo.repo_root().join(&diff.path);
         if src.is_file() {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
+            if target.is_dir() {
+                let _ = fs::remove_dir_all(&target);
+            }
             fs::copy(&src, &target)?;
         }
     }
     Ok(())
+}
+
+fn remove_worktree_target(target: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = fs::remove_dir_all(target);
+        } else {
+            let _ = fs::remove_file(target);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn collect_staged_executable_paths(repo: &GitRepo) -> Result<std::collections::HashSet<String>> {
+    let mut exec = std::collections::HashSet::new();
+    let out = repo.run_git(&[
+        "-c",
+        "core.quotePath=false",
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+    ])?;
+    if !out.status.success() {
+        return Ok(exec);
+    }
+    for record in out.stdout.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(record);
+        if let Some((meta, path)) = line.split_once('\t') {
+            if meta.starts_with("100755 ") {
+                exec.insert(path.to_string());
+            }
+        }
+    }
+    Ok(exec)
 }
 
 struct ValidatedLink {
@@ -530,20 +583,30 @@ fn validate_link_paths(repo: &GitRepo, link_paths: &[String]) -> Result<Vec<Vali
             )));
         }
         let rel = Path::new(trimmed);
-        if rel.is_absolute()
-            || rel.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
+        if rel.is_absolute() {
             return Err(NightwatchError::Config(format!(
                 "{LINK_REJECT_PREFIX} '{trimmed}': must be a relative path within repository without '..'"
             )));
         }
+        let mut norm_rel = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => norm_rel.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(NightwatchError::Config(format!(
+                        "{LINK_REJECT_PREFIX} '{trimmed}': must be a relative path within repository without '..'"
+                    )));
+                }
+            }
+        }
+        if norm_rel.as_os_str().is_empty() {
+            return Err(NightwatchError::Config(format!(
+                "{LINK_REJECT_PREFIX} '{trimmed}': path must reference a repository subdirectory or file"
+            )));
+        }
 
-        let posix_rel = trimmed.replace('\\', "/");
+        let posix_rel = norm_rel.to_string_lossy().replace('\\', "/");
         let tracked = repo.run_git(&["ls-files", "--error-unmatch", "--", &posix_rel])?;
         if tracked.status.success() {
             return Err(NightwatchError::Config(format!(
@@ -558,7 +621,7 @@ fn validate_link_paths(repo: &GitRepo, link_paths: &[String]) -> Result<Vec<Vali
             )));
         }
 
-        let candidate = repo.repo_root().join(rel);
+        let candidate = repo.repo_root().join(&norm_rel);
         if fs::symlink_metadata(&candidate).is_err() || !candidate.exists() {
             return Err(NightwatchError::Config(format!(
                 "{LINK_REJECT_PREFIX} '{trimmed}': target does not exist in workspace"
@@ -572,7 +635,7 @@ fn validate_link_paths(repo: &GitRepo, link_paths: &[String]) -> Result<Vec<Vali
         }
 
         validated.push(ValidatedLink {
-            rel: rel.to_path_buf(),
+            rel: norm_rel,
             canon_target,
         });
     }

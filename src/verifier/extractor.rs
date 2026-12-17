@@ -101,9 +101,16 @@ pub fn extract_high_risk_slices_scoped(
         entry.related_findings.push(finding.clone());
     }
 
-    // Also include disputed targets whose Layer 1 finding was suppressed from `findings`!
+    // Also include disputed targets whose Layer 1 finding was suppressed from `findings`,
+    // provided the file is still present as a non-deleted change in `diff_map`.
     for dispute in disputes {
         if dispute.file == "(commit)" || dispute.file == "(probe)" {
+            continue;
+        }
+        let Some(diff) = diff_map.get(dispute.file.as_str()) else {
+            continue;
+        };
+        if diff.is_binary || diff.status == DiffStatus::Deleted {
             continue;
         }
         let key = (dispute.file.clone(), dispute.symbol.clone());
@@ -346,7 +353,8 @@ fn try_extract_ast_node(
         .to_ascii_lowercase();
     let lang = match ext.as_str() {
         "rs" => Language::from(tree_sitter_rust::LANGUAGE),
-        "ts" | "tsx" | "mjs" | "cjs" => Language::from(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        "ts" | "mjs" | "cjs" => Language::from(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        "tsx" => Language::from(tree_sitter_typescript::LANGUAGE_TSX),
         "js" | "jsx" => Language::from(tree_sitter_javascript::LANGUAGE),
         "c" => Language::from(tree_sitter_c::LANGUAGE),
         "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => {
@@ -360,7 +368,7 @@ fn try_extract_ast_node(
     let tree = parser.parse(source, None)?;
     let target_row = line_hint.unwrap_or(1).saturating_sub(1);
 
-    let mut best: Option<Node<'_>> = None;
+    let mut best: Option<(u8, Node<'_>)> = None;
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
         let is_enclosing = matches!(
@@ -375,15 +383,45 @@ fn try_extract_ast_node(
                 | "struct_specifier"
         );
         if is_enclosing {
-            let text = node.utf8_text(source.as_bytes()).unwrap_or("");
-            let covers_line =
-                node.start_position().row <= target_row && target_row <= node.end_position().row;
-            let matches_symbol = symbol.is_some_and(|s| text.contains(s));
-            if covers_line || matches_symbol {
+            let covers_line = line_hint.is_some()
+                && node.start_position().row <= target_row
+                && target_row <= node.end_position().row;
+            let declared_name_matches = symbol.is_some_and(|s| {
+                node.child_by_field_name("name")
+                    .or_else(|| node.child_by_field_name("declarator"))
+                    .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                    .is_some_and(|raw| {
+                        raw.trim()
+                            .split('(')
+                            .next()
+                            .is_some_and(|head| head.split_whitespace().last() == Some(s))
+                    })
+            });
+            let body_mentions_symbol = line_hint.is_none()
+                && symbol
+                    .is_some_and(|s| node.utf8_text(source.as_bytes()).unwrap_or("").contains(s));
+            let tier = if covers_line {
+                3
+            } else if declared_name_matches {
+                2
+            } else if body_mentions_symbol {
+                1
+            } else {
+                0
+            };
+            if tier > 0 {
                 best = match best {
-                    None => Some(node),
-                    Some(prev) if node.byte_range().len() <= prev.byte_range().len() => Some(node),
-                    Some(prev) => Some(prev),
+                    None => Some((tier, node)),
+                    Some((prev_tier, prev)) => {
+                        if tier > prev_tier
+                            || (tier == prev_tier
+                                && node.byte_range().len() <= prev.byte_range().len())
+                        {
+                            Some((tier, node))
+                        } else {
+                            Some((prev_tier, prev))
+                        }
+                    }
                 };
             }
         }
@@ -393,7 +431,7 @@ fn try_extract_ast_node(
         }
     }
 
-    best.and_then(|n| n.utf8_text(source.as_bytes()).ok())
+    best.and_then(|(_, n)| n.utf8_text(source.as_bytes()).ok())
         .map(str::to_string)
 }
 

@@ -98,8 +98,6 @@ fn has_sanitizer_keyword(ident: &str) -> bool {
                 | "redacted"
                 | "mask"
                 | "masked"
-                | "digest"
-                | "evp"
         )
     })
 }
@@ -418,7 +416,7 @@ fn expr_is_tainted(
         if n.kind() == "call_expression" {
             return !is_sanitizer_call(n, source, summary);
         }
-        if n.kind() == "identifier" {
+        if matches!(n.kind(), "identifier" | "field_identifier") {
             let txt = node_text(n, source);
             if !state.sanitized.contains(txt)
                 && (state.tainted.contains(txt) || is_sensitive_name(txt))
@@ -526,12 +524,12 @@ fn update_binding(
     state: &mut FlowState,
     summary: &LocalHelperSummary,
 ) {
-    if expr_is_sanitized(rhs, source, summary) {
-        state.tainted.remove(var);
-        state.sanitized.insert(var.to_string());
-    } else if expr_is_tainted(rhs, source, state, summary) {
+    if expr_is_tainted(rhs, source, state, summary) {
         state.sanitized.remove(var);
         state.tainted.insert(var.to_string());
+    } else if expr_is_sanitized(rhs, source, summary) {
+        state.tainted.remove(var);
+        state.sanitized.insert(var.to_string());
     } else {
         state.tainted.remove(var);
     }

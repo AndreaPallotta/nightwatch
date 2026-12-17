@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use nightwatch::analyzer::{is_finding_suppressed, run_scan, run_scan_since, ScanReport};
-use nightwatch::briefing::{build_briefing, render_markdown, Briefing};
+use nightwatch::briefing::{build_briefing, build_briefing_with_deep, render_markdown, Briefing};
 use nightwatch::commit_guard::{check_commit_message, install_git_hooks};
 use nightwatch::config::{InvariantsConfig, INVARIANTS_REL_PATH};
 use nightwatch::git::GitRepo;
@@ -334,20 +334,33 @@ fn run_cli() -> Result<ExitCode> {
             deep,
         } => {
             let store = RunStore::open(&repo)?;
+            let mut deep_audit = None;
+            let mut deep_probe = None;
             if deep {
                 let audit = run_layer2_audit(&repo, &store, false, None, None)?;
                 if !audit.provider_configured {
                     eprintln!("[info] Layer 2 audit skipped: no provider configured.");
+                } else {
+                    deep_audit = Some(audit);
                 }
-                if run_probes(&repo, &store, false, false)?.is_none() {
-                    eprintln!(
-                        "[info] Runtime probes skipped: [probes].test_command not configured."
-                    );
+                match run_probes(&repo, &store, false, false)? {
+                    Some(probe) => {
+                        deep_probe = Some(probe);
+                    }
+                    None => {
+                        eprintln!(
+                            "[info] Runtime probes skipped: [probes].test_command not configured."
+                        );
+                    }
                 }
             }
-            let briefing = build_briefing(&repo, &store)?;
+            let briefing =
+                build_briefing_with_deep(&repo, &store, deep_audit.as_ref(), deep_probe.as_ref())?;
             let markdown = render_markdown(&briefing, obsidian);
-            let _ = store.save_briefing(&markdown)?;
+            let is_active_unclosed = store.active_meta()?.is_some_and(|m| m.closed_at.is_none());
+            if !deep || is_active_unclosed {
+                let _ = store.save_briefing(&markdown)?;
+            }
             if let Some(export_path) = export {
                 if let Some(parent) = export_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent)?;

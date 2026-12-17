@@ -15,10 +15,10 @@ use crate::model::{
     AuditVerdictEntry, DisputeEntry, Finding, FindingCategory, NightwatchError, ProbeRunEntry,
     QuestionEntry, Result,
 };
-use crate::probes::compute_tree_hash;
+use crate::probes::{compute_tree_hash, ProbeReport};
 use crate::run_store::{RunLedger, RunStore};
 use crate::verifier::extractor::extract_high_risk_slices;
-use crate::verifier::{verdict_to_finding, SliceVerdict};
+use crate::verifier::{verdict_to_finding, AuditReport, SliceVerdict};
 
 /// Diff and commit-volume statistics for a Nightwatch run briefing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +95,23 @@ pub struct Briefing {
 /// deduplicates findings by `(rule_id, file, symbol)`, ranks by `severity * blast_radius`,
 /// collapses `>3` entries sharing the same `rule_id`, and pins all disputes at the top.
 pub fn build_briefing(repo: &GitRepo, store: &RunStore) -> Result<Briefing> {
-    let meta = store.active_meta()?;
+    build_briefing_with_deep(repo, store, None, None)
+}
+
+/// Builds a [`Briefing`], optionally projecting in-memory `--deep` audit/probe results when no
+/// active unclosed run ledger is available (e.g., unstarted or already-closed runs).
+pub fn build_briefing_with_deep(
+    repo: &GitRepo,
+    store: &RunStore,
+    deep_audit: Option<&AuditReport>,
+    deep_probe: Option<&ProbeReport>,
+) -> Result<Briefing> {
+    let is_deep = deep_audit.is_some() || deep_probe.is_some();
+    let meta = if is_deep {
+        store.active_meta()?.filter(|m| m.closed_at.is_none())
+    } else {
+        store.active_meta()?
+    };
     let run_id = meta
         .as_ref()
         .map(|m| m.run_id.clone())
@@ -122,10 +138,13 @@ pub fn build_briefing(repo: &GitRepo, store: &RunStore) -> Result<Briefing> {
     )?;
     let current_hashes: HashSet<String> =
         current_slices.into_iter().map(|s| s.slice_hash).collect();
-    let layer2_verdicts = project_active_verdicts(&ledger.audit_verdicts, &current_hashes);
-    let probe_summary = if ledger.probe_results.is_empty() {
-        None
+    let verdict_source = if meta.is_some() {
+        ledger.audit_verdicts.as_slice()
     } else {
+        deep_audit.map(|a| a.verdicts.as_slice()).unwrap_or(&[])
+    };
+    let layer2_verdicts = project_active_verdicts(verdict_source, &current_hashes);
+    let probe_summary = if !ledger.probe_results.is_empty() {
         let current_tree_hash = compute_tree_hash(repo, false)?;
         ledger
             .probe_results
@@ -133,6 +152,25 @@ pub fn build_briefing(repo: &GitRepo, store: &RunStore) -> Result<Briefing> {
             .rev()
             .find(|entry| entry.tree_hash == current_tree_hash)
             .cloned()
+    } else if let Some(probe) = deep_probe {
+        let current_tree_hash = compute_tree_hash(repo, false)?;
+        if probe.tree_hash == current_tree_hash {
+            Some(ProbeRunEntry {
+                tree_hash: probe.tree_hash.clone(),
+                command: config.probes.test_command.clone().unwrap_or_default(),
+                passed: probe.passed,
+                duration_ms: probe.duration_ms,
+                findings: probe.findings.clone(),
+                mutants_tested: probe.mutants_tested,
+                mutants_killed: probe.mutants_killed,
+                mutation_enabled: config.probes.enable_mutation && probe.mutants_tested > 0,
+                created_at: Utc::now().to_rfc3339(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let repo_name = detect_repo_name(repo);

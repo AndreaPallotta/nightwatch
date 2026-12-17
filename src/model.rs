@@ -378,6 +378,8 @@ pub struct ProbeRunEntry {
     pub mutants_tested: usize,
     pub mutants_killed: usize,
     #[serde(default)]
+    pub mutation_enabled: bool,
+    #[serde(default)]
     pub created_at: String,
 }
 
