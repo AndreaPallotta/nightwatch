@@ -10,6 +10,7 @@ use nightwatch::config::{InvariantsConfig, INVARIANTS_REL_PATH};
 use nightwatch::git::GitRepo;
 use nightwatch::mcp::serve_stdio_lazy;
 use nightwatch::model::{DisputeEntry, Finding, NightwatchError};
+use nightwatch::probes::{run_probes, ProbeReport};
 use nightwatch::resolve::{apply_resolutions_with_fix_out, ResolutionAction};
 use nightwatch::run_store::RunStore;
 use nightwatch::verifier::{run_layer2_audit, AuditReport, SliceVerdict};
@@ -72,6 +73,24 @@ enum Commands {
         #[arg(long)]
         fail_on_findings: bool,
         /// Emit machine-readable JSON AuditReport output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run baseline tests and optional AST mutation probes inside a disposable Git worktree.
+    Probe {
+        /// Hydrate only staged changes in the Git index into the probe worktree.
+        #[arg(long)]
+        staged: bool,
+        /// Skip AST mutation probes even when enabled in .nightwatch/invariants.toml.
+        #[arg(long)]
+        no_mutation: bool,
+        /// Exit 1 when any High/Critical finding (such as probe-test-failure) occurs.
+        #[arg(long)]
+        fail_on_findings: bool,
+        /// Exit 1 on any probe finding including Medium surviving mutants.
+        #[arg(long)]
+        strict: bool,
+        /// Emit machine-readable JSON ProbeReport output.
         #[arg(long)]
         json: bool,
     },
@@ -248,6 +267,32 @@ fn run_cli() -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+        Commands::Probe {
+            staged,
+            no_mutation,
+            fail_on_findings,
+            strict,
+            json,
+        } => {
+            let store = RunStore::open(&repo)?;
+            let Some(report) = run_probes(&repo, &store, staged, no_mutation)? else {
+                eprintln!(
+                    "No probe `test_command` configured in `.nightwatch/invariants.toml` under `[probes]` at base_sha."
+                );
+                return Ok(ExitCode::from(2));
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_probe_report(&report, staged);
+            }
+            let has_blocking = report.findings.iter().any(|f| f.severity.is_blocking());
+            if (fail_on_findings && has_blocking) || (strict && !report.findings.is_empty()) {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
         Commands::Hook { action } => match action {
             HookAction::PreCommit => run_pre_commit_hook(&repo),
             HookAction::CommitMsg { msg_file } => run_commit_msg_hook(&repo, msg_file),
@@ -293,6 +338,11 @@ fn run_cli() -> Result<ExitCode> {
                 let audit = run_layer2_audit(&repo, &store, false, None, None)?;
                 if !audit.provider_configured {
                     eprintln!("[info] Layer 2 audit skipped: no provider configured.");
+                }
+                if run_probes(&repo, &store, false, false)?.is_none() {
+                    eprintln!(
+                        "[info] Runtime probes skipped: [probes].test_command not configured."
+                    );
                 }
             }
             let briefing = build_briefing(&repo, &store)?;
@@ -485,6 +535,23 @@ fn print_audit_report(report: &AuditReport, staged: bool) {
             .filter(|f| f.severity.is_blocking())
             .count()
     );
+}
+
+fn print_probe_report(report: &ProbeReport, staged: bool) {
+    let scope = if staged { "staged" } else { "working tree" };
+    let status = if report.passed { "PASS" } else { "FAIL" };
+    let cache = if report.cached { " (cached)" } else { "" };
+    println!(
+        "Nightwatch probe ({scope}){cache}: {status} in {} ms (mutants: {}/{} killed)",
+        report.duration_ms, report.mutants_killed, report.mutants_tested
+    );
+    for f in &report.findings {
+        let loc = f
+            .line
+            .map(|l| format!("{}:{}", f.file, l))
+            .unwrap_or_else(|| f.file.clone());
+        println!("[{}] {} ({}): {}", f.severity, f.rule_id, loc, f.message);
+    }
 }
 
 fn run_commit_msg_hook(repo: &GitRepo, msg_file: PathBuf) -> Result<ExitCode> {
