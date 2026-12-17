@@ -260,7 +260,11 @@ pub fn is_finding_suppressed(
     is_finding_allowlisted(finding, config) || disputes.iter().any(|d| d.matches_finding(finding))
 }
 
-fn load_new_source(repo: &GitRepo, rel_path: &str, staged_only: bool) -> Result<Option<String>> {
+pub(crate) fn load_new_source(
+    repo: &GitRepo,
+    rel_path: &str,
+    staged_only: bool,
+) -> Result<Option<String>> {
     let clean_rel = validate_rel_path(rel_path)?;
     let bytes = if staged_only {
         let obj_spec = format!(":{clean_rel}");

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::GitRepo;
 use crate::model::{
-    short_sha256_hex, AssumptionEntry, DisputeEntry, NightwatchError, QuestionEntry, Result,
-    RunMeta,
+    short_sha256_hex, AssumptionEntry, AuditVerdictEntry, DisputeEntry, NightwatchError,
+    ProbeRunEntry, QuestionEntry, Result, RunMeta,
 };
 
 /// Materialized contents of a run's append-only JSONL ledger.
@@ -18,6 +18,10 @@ pub struct RunLedger {
     pub assumptions: Vec<AssumptionEntry>,
     pub questions: Vec<QuestionEntry>,
     pub disputes: Vec<DisputeEntry>,
+    #[serde(default)]
+    pub audit_verdicts: Vec<AuditVerdictEntry>,
+    #[serde(default)]
+    pub probe_results: Vec<ProbeRunEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +30,8 @@ enum LedgerRecord {
     Assumption(AssumptionEntry),
     Question(QuestionEntry),
     Dispute(DisputeEntry),
+    AuditVerdict(AuditVerdictEntry),
+    ProbeResult(ProbeRunEntry),
 }
 
 struct LockGuard(File);
@@ -188,6 +194,20 @@ impl RunStore {
         self.append_record(&LedgerRecord::Dispute(entry.clone()))
     }
 
+    /// Appends an [`AuditVerdictEntry`] ONLY if an active, unclosed run exists.
+    ///
+    /// Returns `Ok(false)` cleanly when the run is unstarted (`meta.json` absent) or already closed.
+    pub fn append_audit_verdict_if_active(&self, entry: &AuditVerdictEntry) -> Result<bool> {
+        self.append_record_if_active(&LedgerRecord::AuditVerdict(entry.clone()))
+    }
+
+    /// Appends a [`ProbeRunEntry`] ONLY if an active, unclosed run exists.
+    ///
+    /// Returns `Ok(false)` cleanly when the run is unstarted (`meta.json` absent) or already closed.
+    pub fn append_probe_result_if_active(&self, entry: &ProbeRunEntry) -> Result<bool> {
+        self.append_record_if_active(&LedgerRecord::ProbeResult(entry.clone()))
+    }
+
     /// Persists `briefing.md` inside the run directory atomically under exclusive `flock`.
     ///
     /// Skips writing and returns `Ok(None)` if no run (`meta.json`) exists yet.
@@ -255,9 +275,31 @@ impl RunStore {
                     LedgerRecord::Assumption(a) => ledger.assumptions.push(a),
                     LedgerRecord::Question(q) => ledger.questions.push(q),
                     LedgerRecord::Dispute(d) => ledger.disputes.push(d),
+                    LedgerRecord::AuditVerdict(v) => ledger.audit_verdicts.push(v),
+                    LedgerRecord::ProbeResult(p) => ledger.probe_results.push(p),
                 }
             }
             Ok(ledger)
+        })
+    }
+
+    fn append_record_if_active(&self, record: &LedgerRecord) -> Result<bool> {
+        let mut line = serde_json::to_string(record)?;
+        line.push('\n');
+
+        self.with_lock(|| {
+            match self.read_meta_locked()? {
+                Some(meta) if meta.closed_at.is_none() => {}
+                _ => return Ok(false),
+            }
+
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.ledger_path)?;
+            file.write_all(line.as_bytes())?;
+            file.flush()?;
+            Ok(true)
         })
     }
 

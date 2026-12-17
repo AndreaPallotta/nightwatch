@@ -1,3 +1,6 @@
+pub mod extractor;
+pub mod user_config;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::InvariantsConfig;
