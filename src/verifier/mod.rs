@@ -1,10 +1,16 @@
+pub mod cli_provider;
 pub mod extractor;
+pub mod http_provider;
 pub mod user_config;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::InvariantsConfig;
 use crate::model::{Finding, Result, Severity};
+
+use cli_provider::CliSliceVerifier;
+use http_provider::HttpSliceVerifier;
+use user_config::ResolvedLayer2Provider;
 
 /// Isolated high-risk code slice passed to a Layer 2 (v2) [`SliceVerifier`].
 ///
@@ -56,6 +62,84 @@ pub trait SliceVerifier: Send + Sync {
 
     /// Evaluates a single isolated [`HighRiskSlice`] against its active invariants.
     fn verify(&self, slice: &HighRiskSlice) -> Result<SliceVerdict>;
+}
+
+/// Builds the adversarial audit prompt containing strictly the [`HighRiskSlice`] JSON.
+pub fn build_adversarial_prompt(slice: &HighRiskSlice) -> Result<String> {
+    let slice_json = serde_json::to_string_pretty(slice)?;
+    Ok(format!(
+        "You are an independent adversarial security and invariant auditor.\n\
+Audit ONLY the following isolated HighRiskSlice JSON against its `active_invariants`.\n\
+Do not assume unseen safeguards exist. Reply with ONLY a single raw JSON object (no prose) matching one of:\n\
+1. {{\"verdict\":\"confirmed_safe\",\"rationale\":\"...\"}}\n\
+2. {{\"verdict\":\"flagged\",\"severity\":\"critical|high|medium|low\",\"summary\":\"...\",\"evidence\":\"...\",\"recommendation\":\"...\"}}\n\
+3. {{\"verdict\":\"inconclusive\",\"reason\":\"...\"}}\n\n\
+HighRiskSlice:\n{slice_json}\n"
+    ))
+}
+
+/// Parses a provider text response (plain or fenced JSON) into a [`SliceVerdict`].
+///
+/// Unparseable or malformed outputs safely fall back to [`SliceVerdict::Inconclusive`].
+pub fn parse_verdict_json(raw: &str) -> SliceVerdict {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return SliceVerdict::Inconclusive {
+            reason: "Provider returned empty response".to_string(),
+        };
+    }
+
+    if let Ok(verdict) = serde_json::from_str::<SliceVerdict>(trimmed) {
+        return verdict;
+    }
+
+    let stripped = unwrap_json_fence(trimmed);
+    if let Ok(verdict) = serde_json::from_str::<SliceVerdict>(stripped) {
+        return verdict;
+    }
+
+    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
+        if start < end {
+            if let Ok(verdict) = serde_json::from_str::<SliceVerdict>(&stripped[start..=end]) {
+                return verdict;
+            }
+        }
+    }
+
+    let preview: String = trimmed.chars().take(160).collect();
+    SliceVerdict::Inconclusive {
+        reason: format!("Could not parse provider verdict JSON: {preview}"),
+    }
+}
+
+fn unwrap_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        let after_header = after_lang.trim_start_matches(['\r', '\n']);
+        if let Some(idx) = after_header.rfind("```") {
+            return after_header[..idx].trim();
+        }
+    }
+    trimmed
+}
+
+/// Instantiates the concrete [`SliceVerifier`] for a resolved provider configuration.
+pub fn build_provider(
+    resolved: &ResolvedLayer2Provider,
+    timeout_secs: u64,
+) -> Result<Box<dyn SliceVerifier>> {
+    match resolved {
+        ResolvedLayer2Provider::Cli(cli) => {
+            Ok(Box::new(CliSliceVerifier::new(cli.clone(), timeout_secs)))
+        }
+        ResolvedLayer2Provider::Http(http) => {
+            Ok(Box::new(HttpSliceVerifier::new(http.clone(), timeout_secs)))
+        }
+    }
 }
 
 #[cfg(test)]
