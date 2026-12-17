@@ -1,3 +1,4 @@
+mod security;
 mod signals;
 
 use std::collections::HashSet;
@@ -8,6 +9,9 @@ use tree_sitter::{Language, Node, Parser};
 use crate::adapter::{ExportSymbol, FileAnalysisContext, FileSignals, LanguageAdapter};
 use crate::model::{Finding, FindingCategory, Severity};
 
+use security::{
+    analyze_function_fail_open, analyze_function_security, compute_local_helper_summary,
+};
 use signals::{
     analyze_test_skips, check_assertion_drop, collect_detected_defaults, compute_fingerprint,
     is_cpp_test_file,
@@ -53,8 +57,11 @@ impl LanguageAdapter for CppAdapter {
 
         let mut collector = AnalysisCollector::new(ctx.file_path, &added_set, all_lines_active);
         let fns = collect_functions(root, ctx.new_source);
+        let summary = compute_local_helper_summary(&fns, ctx.new_source);
 
         for func in &fns {
+            analyze_function_security(func, ctx.new_source, &summary, &mut collector);
+            analyze_function_fail_open(func, ctx.new_source, &mut collector);
             if let Some(fp) = compute_fingerprint(ctx.file_path, func, ctx.new_source) {
                 collector.signals.fingerprints.push(fp);
             }
@@ -152,6 +159,7 @@ impl<'a> AnalysisCollector<'a> {
 pub(super) struct CppFunc<'a> {
     pub(super) name: String,
     pub(super) line: usize,
+    pub(super) params: Vec<String>,
     pub(super) body: Node<'a>,
     pub(super) is_exportable: bool,
 }
@@ -205,6 +213,27 @@ pub(super) fn extract_declarator_ident<'a>(mut node: Node<'a>, source: &'a str) 
     }
 }
 
+fn extract_func_params(func_decl: Node<'_>, source: &str) -> Vec<String> {
+    let mut params = Vec::new();
+    let Some(param_list) = func_decl.child_by_field_name("parameters") else {
+        return params;
+    };
+    let mut cursor = param_list.walk();
+    for child in param_list.named_children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "parameter_declaration" | "optional_parameter_declaration"
+        ) {
+            if let Some(decl) = child.child_by_field_name("declarator") {
+                if let Some(name) = extract_declarator_ident(decl, source) {
+                    params.push(name);
+                }
+            }
+        }
+    }
+    params
+}
+
 pub(super) fn unwrap_function_declarator(mut node: Node<'_>) -> Option<Node<'_>> {
     loop {
         if node.kind() == "function_declarator" {
@@ -248,6 +277,7 @@ fn collect_functions<'a>(root: Node<'a>, source: &'a str) -> Vec<CppFunc<'a>> {
                         out.push(CppFunc {
                             name,
                             line: node.start_position().row + 1,
+                            params: extract_func_params(fdecl, source),
                             body,
                             is_exportable,
                         });
