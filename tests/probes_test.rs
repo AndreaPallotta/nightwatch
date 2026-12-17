@@ -1,0 +1,430 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+
+use nightwatch::config::INVARIANTS_REL_PATH;
+use nightwatch::git::GitRepo;
+use nightwatch::model::{FindingCategory, Severity};
+use nightwatch::probes::{compute_tree_hash, run_probes};
+use nightwatch::run_store::RunStore;
+use tempfile::TempDir;
+
+static ENV_MUTEX: Mutex<()> = Mutex::new(());
+
+struct EnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    _dir: TempDir,
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn new_with_data_dir(vars: &[(&'static str, Option<&str>)]) -> Self {
+        let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new().expect("temp dir");
+        let data_dir = dir.path().join("nw-data");
+        let mut saved = vec![(
+            "NIGHTWATCH_DATA_DIR",
+            std::env::var_os("NIGHTWATCH_DATA_DIR"),
+        )];
+        std::env::set_var("NIGHTWATCH_DATA_DIR", &data_dir);
+        for (key, val) in vars {
+            saved.push((*key, std::env::var_os(key)));
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self {
+            _lock: lock,
+            _dir: dir,
+            saved,
+        }
+    }
+
+    fn data_dir(&self) -> std::path::PathBuf {
+        self._dir.path().join("nw-data")
+    }
+
+    fn path(&self) -> &Path {
+        self._dir.path()
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, old) in &self.saved {
+            match old {
+                Some(val) => std::env::set_var(key, val),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+fn git(repo_dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_rust_probe_repo(
+    cargo_toml: &str,
+    lib_rs: &str,
+    invariants_toml: &str,
+    gitignore: Option<&str>,
+) -> TempDir {
+    let dir = TempDir::new().expect("temp dir");
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "Nightwatch Test"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "test@nightwatch.local"],
+    );
+
+    if let Some(ignore) = gitignore {
+        fs::write(dir.path().join(".gitignore"), ignore).expect("write .gitignore");
+    }
+    fs::write(dir.path().join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
+    fs::create_dir_all(dir.path().join("src")).expect("create src dir");
+    fs::write(dir.path().join("src/lib.rs"), lib_rs).expect("write src/lib.rs");
+
+    let inv_path = dir.path().join(INVARIANTS_REL_PATH);
+    fs::create_dir_all(inv_path.parent().unwrap()).expect("create .nightwatch");
+    fs::write(&inv_path, invariants_toml).expect("write invariants.toml");
+
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-m", "chore: initial repo (#14)"]);
+    dir
+}
+
+#[test]
+fn probes_load_commands_from_base_sha_clean_up_raii_worktree_and_set_rust_target_cache() {
+    let data_guard = EnvGuard::new_with_data_dir(&[("CARGO_TARGET_DIR", None)]);
+    let data_dir = data_guard.data_dir();
+
+    let cargo_toml = r#"[package]
+name = "probe_sample"
+version = "0.1.0"
+edition = "2021"
+"#;
+    let lib_rs = r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn failing_baseline() {
+        assert_eq!(1, 2);
+    }
+}
+"#;
+    let base_invariants = r#"[probes]
+test_command = "cargo test --offline"
+timeout_secs = 60
+"#;
+
+    let repo_dir = init_rust_probe_repo(cargo_toml, lib_rs, base_invariants, None);
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let store = RunStore::open(&repo).expect("open run store");
+    store.start_or_resume(None, Some("14")).expect("start run");
+
+    // Tamper with working-tree .nightwatch/invariants.toml to a passing command; probe must ignore it.
+    fs::write(
+        repo_dir.path().join(INVARIANTS_REL_PATH),
+        "[probes]\ntest_command = \"exit 0\"\n",
+    )
+    .expect("tamper working tree invariants");
+
+    let cwd_before = std::env::current_dir().expect("cwd before");
+    let report = run_probes(&repo, &store, false, false)
+        .expect("run_probes should succeed cleanly even when baseline test fails")
+        .expect("probes configured at base_sha");
+    let cwd_after = std::env::current_dir().expect("cwd after");
+
+    assert_eq!(cwd_before, cwd_after, "CWD must remain untouched");
+    assert!(!report.passed);
+    assert!(!report.cached);
+    let failure = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "probe-test-failure")
+        .expect("probe-test-failure finding expected");
+    assert_eq!(failure.severity, Severity::High);
+    assert_eq!(failure.category, FindingCategory::Probe);
+    assert_eq!(failure.file, "(probe)");
+
+    // Disposable worktree must be removed cleanly.
+    let worktrees = git(repo_dir.path(), &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        worktrees.matches("worktree ").count(),
+        1,
+        "expected only main worktree after RAII cleanup, got:\n{worktrees}"
+    );
+
+    // Rust CARGO_TARGET_DIR cache must live under $NIGHTWATCH_DATA_DIR/probe-cache/, not inside repo.
+    assert!(!repo_dir.path().join("target").exists());
+    let probe_cache = data_dir.join("probe-cache");
+    assert!(
+        probe_cache.exists(),
+        "expected Rust probe cache directory at {}",
+        probe_cache.display()
+    );
+
+    // Re-running on unchanged tree_hash should hit ledger cache.
+    let cached_report = run_probes(&repo, &store, false, false)
+        .expect("second run_probes")
+        .expect("cached report");
+    assert!(cached_report.cached);
+    assert_eq!(cached_report.tree_hash, report.tree_hash);
+}
+
+#[test]
+fn probes_validate_link_paths_and_preserve_staged_vs_working_hydration() {
+    let env_guard = EnvGuard::new_with_data_dir(&[("CARGO_TARGET_DIR", None)]);
+
+    let cargo_toml = r#"[package]
+name = "probe_hydration"
+version = "0.1.0"
+edition = "2021"
+"#;
+    let committed_lib = r#"pub fn value() -> i32 {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_staged_value_and_linked_dep() {
+        let token = std::fs::read_to_string("deps/token.txt").expect("linked dep readable");
+        assert_eq!(token.trim(), "ok-dep");
+        assert_eq!(value(), 2);
+    }
+}
+"#;
+    let valid_invariants = r#"[probes]
+test_command = "cargo test --offline"
+link_paths = ["deps"]
+"#;
+
+    let repo_dir =
+        init_rust_probe_repo(cargo_toml, committed_lib, valid_invariants, Some("deps/\n"));
+    fs::create_dir_all(repo_dir.path().join("deps")).expect("create deps");
+    fs::write(repo_dir.path().join("deps/token.txt"), "ok-dep\n").expect("write token");
+
+    // Stage value() -> 2, then modify working tree (unstaged) to value() -> 3.
+    let staged_lib = committed_lib.replace("1\n}", "2\n}");
+    fs::write(repo_dir.path().join("src/lib.rs"), &staged_lib).expect("write staged lib");
+    git(repo_dir.path(), &["add", "src/lib.rs"]);
+
+    let working_lib = committed_lib.replace("1\n}", "3\n}");
+    fs::write(repo_dir.path().join("src/lib.rs"), &working_lib).expect("write unstaged lib");
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+    // Deliberately do NOT start a run: unstarted runs must skip persistence cleanly without error.
+
+    let staged_hash = compute_tree_hash(&repo, true).expect("staged hash");
+    let working_hash = compute_tree_hash(&repo, false).expect("working hash");
+    assert_ne!(staged_hash, working_hash);
+
+    let staged_report = run_probes(&repo, &store, true, false)
+        .expect("staged probe")
+        .expect("probe report");
+    assert!(
+        staged_report.passed,
+        "staged hydration should pass (value() == 2 and deps linked): {:?}",
+        staged_report.findings
+    );
+
+    let working_report = run_probes(&repo, &store, false, false)
+        .expect("working probe")
+        .expect("probe report");
+    assert!(
+        !working_report.passed,
+        "working hydration should fail (value() == 3)"
+    );
+
+    // Now test link_paths validation rejections on committed base_sha configs.
+    let outside_dir = env_guard.path().join("outside-target");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    fs::create_dir_all(repo_dir.path().join("unignored_dir")).expect("create unignored_dir");
+    fs::write(repo_dir.path().join("unignored_dir/f.txt"), "hi").expect("write unignored");
+
+    let mut invalid_cases = vec![
+        "../escape".to_string(),
+        outside_dir.to_string_lossy().into_owned(),
+        "src/lib.rs".to_string(),    // tracked path
+        "unignored_dir".to_string(), // not gitignored
+    ];
+    #[cfg(unix)]
+    {
+        let escape_link = repo_dir.path().join("deps_escape");
+        std::os::unix::fs::symlink(&outside_dir, &escape_link).expect("create symlink escape");
+        fs::write(repo_dir.path().join(".gitignore"), "deps/\ndeps_escape\n")
+            .expect("update gitignore");
+        git(repo_dir.path(), &["add", ".gitignore"]);
+        git(
+            repo_dir.path(),
+            &["commit", "-m", "chore: ignore link (#14)"],
+        );
+        invalid_cases.push("deps_escape".to_string());
+    }
+
+    for bad_link in invalid_cases {
+        let escaped = bad_link.replace('\\', "\\\\").replace('"', "\\\"");
+        let cfg = format!("[probes]\ntest_command = \"exit 0\"\nlink_paths = [\"{escaped}\"]\n");
+        fs::write(repo_dir.path().join(INVARIANTS_REL_PATH), cfg).expect("write bad link cfg");
+        git(repo_dir.path(), &["add", INVARIANTS_REL_PATH]);
+        git(
+            repo_dir.path(),
+            &["commit", "-m", "test: bad link path (#14)"],
+        );
+
+        let err = run_probes(&repo, &store, true, false)
+            .expect_err(&format!("expected link_path '{bad_link}' to be rejected"));
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("link_path") || msg.contains("link"),
+            "unexpected error for '{bad_link}': {err}"
+        );
+    }
+}
+
+#[test]
+fn probes_detect_surviving_ast_mutants_on_untested_branches_and_kill_tested_ones() {
+    let _env_guard = EnvGuard::new_with_data_dir(&[("CARGO_TARGET_DIR", None)]);
+
+    let cargo_toml = r#"[package]
+name = "probe_mutation"
+version = "0.1.0"
+edition = "2021"
+"#;
+    let base_lib = r#"pub fn identity(x: i32) -> i32 {
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_test() {
+        assert_eq!(identity(4), 4);
+    }
+}
+"#;
+    let invariants = r#"[probes]
+setup_command = "echo ready > .probe_setup"
+setup_timeout_secs = 60
+test_command = "cargo test --offline"
+timeout_secs = 60
+enable_mutation = true
+max_mutants = 5
+"#;
+
+    let repo_dir = init_rust_probe_repo(cargo_toml, base_lib, invariants, Some(".probe_setup\n"));
+
+    // Add both a tested `==` condition and several untested newly added branches/literals.
+    let updated_lib = r#"pub fn identity(x: i32) -> i32 {
+    x
+}
+
+pub fn checked_equal(a: i32, b: i32) -> bool {
+    a == b
+}
+
+pub fn untested_branches(x: i32) -> bool {
+    if x == 10 {
+        return true;
+    }
+    if x != 20 {
+        return false;
+    }
+    if x < 30 {
+        return true;
+    }
+    if x > 40 {
+        return false;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_setup_and_checked_equal() {
+        assert!(std::path::Path::new(".probe_setup").exists());
+        assert_eq!(identity(4), 4);
+        assert!(checked_equal(5, 5));
+        assert!(!checked_equal(5, 6));
+    }
+}
+"#;
+    fs::write(repo_dir.path().join("src/lib.rs"), updated_lib).expect("update src/lib.rs");
+
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+    let store = RunStore::open(&repo).expect("open store");
+    store.start_or_resume(None, Some("14")).expect("start run");
+
+    let report = run_probes(&repo, &store, false, false)
+        .expect("run_probes")
+        .expect("probe report");
+    assert!(
+        report.passed,
+        "baseline probe should pass: {:?}",
+        report.findings
+    );
+    assert!(report.mutants_tested <= 5);
+    assert!(report.mutants_tested >= 2);
+    assert!(
+        report.mutants_killed >= 1,
+        "expected tested checked_equal mutant to be killed"
+    );
+
+    // `checked_equal`'s `==` -> `!=` mutation MUST be killed and NOT emitted.
+    let checked_survivor = report.findings.iter().find(|f| {
+        f.rule_id == "probe-surviving-mutant"
+            && f.symbol.as_deref().unwrap_or("").contains("checked_equal")
+    });
+    assert!(
+        checked_survivor.is_none(),
+        "killed mutant in checked_equal should not emit probe-surviving-mutant"
+    );
+
+    // At least one untested branch mutant MUST survive.
+    let survivors: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "probe-surviving-mutant")
+        .collect();
+    assert!(
+        !survivors.is_empty(),
+        "expected at least one probe-surviving-mutant for untested_branches"
+    );
+    for finding in survivors {
+        assert_eq!(finding.severity, Severity::Medium);
+        assert_eq!(finding.category, FindingCategory::Probe);
+        assert_eq!(finding.file, "src/lib.rs");
+    }
+
+    // Active run ledger must record the probe run entry.
+    let ledger = store.load_ledger().expect("load ledger");
+    assert_eq!(ledger.probe_results.len(), 1);
+    assert_eq!(ledger.probe_results[0].tree_hash, report.tree_hash);
+}
