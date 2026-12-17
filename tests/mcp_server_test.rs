@@ -248,7 +248,7 @@ recorded_at = "2026-12-14T00:00:00Z"
         .iter()
         .filter_map(|r| r["rule_id"].as_str())
         .collect();
-    assert_eq!(hard_rule_ids.len(), 19);
+    assert_eq!(hard_rule_ids.len(), 22);
     for expected in [
         "invariant-tamper",
         "protected-path",
@@ -269,6 +269,9 @@ recorded_at = "2026-12-14T00:00:00Z"
         "jwt-signature-validation-disabled",
         "fail-open-auth",
         "unsafe-block",
+        "cpp-unsafe-buffer-api",
+        "cpp-command-injection",
+        "cpp-tls-verify-disabled",
     ] {
         assert!(
             hard_rule_ids.contains(&expected),

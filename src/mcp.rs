@@ -350,6 +350,21 @@ fn call_list_invariants(repo: &GitRepo, store: &RunStore, req_id: Value) -> Valu
                 "rule_id": "unsafe-block",
                 "severity": "high",
                 "description": "Blocks newly introduced unsafe blocks in Rust unless allowlisted or disputed"
+            },
+            {
+                "rule_id": "cpp-unsafe-buffer-api",
+                "severity": "critical",
+                "description": "Blocks unsafe unbounded C/C++ buffer APIs (gets, strcpy, strcat, sprintf, vsprintf, unbounded %s scanf)"
+            },
+            {
+                "rule_id": "cpp-command-injection",
+                "severity": "critical",
+                "description": "Blocks dynamic command arguments passed to system() or popen() in C/C++"
+            },
+            {
+                "rule_id": "cpp-tls-verify-disabled",
+                "severity": "critical",
+                "description": "Blocks SSL_VERIFY_NONE and disabled libcurl peer/host TLS verification in C/C++"
             }
         ]
     });
