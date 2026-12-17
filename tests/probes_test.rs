@@ -427,4 +427,108 @@ mod tests {
     let ledger = store.load_ledger().expect("load ledger");
     assert_eq!(ledger.probe_results.len(), 1);
     assert_eq!(ledger.probe_results[0].tree_hash, report.tree_hash);
+
+    // Passing `no_mutation = true` on the same tree_hash must NOT return stale mutation findings from cache.
+    let no_mut_report = run_probes(&repo, &store, false, true)
+        .expect("run_probes --no-mutation")
+        .expect("no-mutation report");
+    assert!(!no_mut_report.cached);
+    assert_eq!(no_mut_report.mutants_tested, 0);
+    assert!(
+        no_mut_report.findings.is_empty(),
+        "no_mutation must suppress mutation findings: {:?}",
+        no_mut_report.findings
+    );
+}
+
+#[test]
+fn probes_mutate_bool_in_binary_expr_strip_trailing_link_slash_and_preserve_staged_exec_bit() {
+    let _env_guard = EnvGuard::new_with_data_dir(&[("CARGO_TARGET_DIR", None)]);
+    let invariants = r#"[probes]
+test_command = "exit 0"
+enable_mutation = true
+max_mutants = 5
+link_paths = ["deps/"]
+"#;
+
+    let repo_dir = init_rust_probe_repo(
+        "[package]\nname = \"probe_bool_exec\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub fn check(ok: bool) -> bool { ok }\n",
+        invariants,
+        Some("deps/\n"),
+    );
+    fs::create_dir_all(repo_dir.path().join("deps")).unwrap();
+    fs::write(repo_dir.path().join("deps/ok.txt"), "1").unwrap();
+
+    // Update src/lib.rs with `ok == true` so only `==` and `true` are added lines.
+    fs::write(
+        repo_dir.path().join("src/lib.rs"),
+        "pub fn check(ok: bool) -> bool {\n    ok == true\n}\n",
+    )
+    .unwrap();
+
+    // Stage an executable script (+x) and ensure `.` link_path fails while `deps/` succeeds.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = repo_dir.path().join("run_exec.sh");
+        fs::write(&script, "#!/usr/bin/env sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        git(repo_dir.path(), &["add", "run_exec.sh", "src/lib.rs"]);
+
+        let mut exec_cfg = fs::read_to_string(repo_dir.path().join(INVARIANTS_REL_PATH)).unwrap();
+        exec_cfg = exec_cfg.replace(
+            "test_command = \"exit 0\"",
+            "test_command = \"./run_exec.sh\"",
+        );
+        fs::write(repo_dir.path().join(INVARIANTS_REL_PATH), exec_cfg).unwrap();
+        git(repo_dir.path(), &["add", INVARIANTS_REL_PATH]);
+        git(
+            repo_dir.path(),
+            &["commit", "-m", "chore: staged exec script (#15)"],
+        );
+        // Re-modify src/lib.rs in index vs HEAD so `ok == true` is in diff_since(base_sha, true).
+        fs::write(
+            repo_dir.path().join("src/lib.rs"),
+            "pub fn check(ok: bool, extra: bool) -> bool {\n    ok == true && extra\n}\n",
+        )
+        .unwrap();
+        git(repo_dir.path(), &["add", "src/lib.rs"]);
+    }
+
+    let repo = GitRepo::open(repo_dir.path()).unwrap();
+    let store = RunStore::open(&repo).unwrap();
+    let report = run_probes(&repo, &store, true, false)
+        .expect("run_probes with deps/ and executable script")
+        .expect("probe report");
+    assert!(
+        report.passed,
+        "expected staged exec + deps/ link to pass: {:?}",
+        report.findings
+    );
+    // Must mutate BOTH `==` and `true` (so 2 mutants tested & surviving).
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.message.contains("`true` -> `false`")),
+        "expected boolean literal inside binary expression (`ok == true`) to be mutated: {:?}",
+        report.findings
+    );
+
+    // Ensure `.` is rejected in link_paths.
+    fs::write(
+        repo_dir.path().join(INVARIANTS_REL_PATH),
+        "[probes]\ntest_command = \"exit 0\"\nlink_paths = [\".\"]\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", INVARIANTS_REL_PATH]);
+    git(
+        repo_dir.path(),
+        &["commit", "-m", "test: reject dot link (#15)"],
+    );
+    let err = run_probes(&repo, &store, false, false).expect_err("`.` link_path must be rejected");
+    assert!(err.to_string().contains("link_paths"));
 }

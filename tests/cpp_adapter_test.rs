@@ -384,3 +384,47 @@ int public_reader(int x) {
     assert!(!export_names.contains(&"main"));
     assert!(!export_names.contains(&"kmod_entry"));
 }
+
+#[test]
+fn detects_field_identifier_taint_partial_sanitizers_and_unfinalized_evp() {
+    let adapter = CppAdapter;
+    let config = InvariantsConfig::default();
+
+    let src = r#"
+#include <iostream>
+#include <string>
+#include <openssl/evp.h>
+#include <openssl/sha.h>
+
+struct Request {
+    std::string api_key;
+    std::string password;
+};
+
+std::string unfinalized_evp_only(const std::string& raw_secret) {
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    EVP_DigestUpdate(ctx, raw_secret.data(), raw_secret.size());
+    EVP_MD_CTX_free(ctx);
+    return raw_secret;
+}
+
+void leak_field_and_partial_hash(const Request& req, const std::string& salt) {
+    std::cout << req.api_key << std::endl;
+    std::string mixed = SHA256(salt) + ":" + req.password;
+    std::cout << mixed << std::endl;
+    std::string fake = unfinalized_evp_only(req.password);
+    std::cout << fake << std::endl;
+}
+"#;
+
+    let signals = adapter.analyze_file(&default_ctx("src/taint_edge.cpp", src, None, &[], &config));
+    let sink_hits: Vec<_> = signals
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "sensitive-unsanitized-sink")
+        .collect();
+    assert!(
+        sink_hits.len() >= 3,
+        "expected unsanitized hits for req.api_key, partial SHA256+password, and unfinalized EVP: {sink_hits:?}"
+    );
+}

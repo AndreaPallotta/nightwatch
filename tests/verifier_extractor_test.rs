@@ -233,6 +233,7 @@ fn append_if_active_skips_unstarted_and_closed_runs_cleanly() {
         findings: vec![],
         mutants_tested: 1,
         mutants_killed: 1,
+        mutation_enabled: true,
         created_at: "2026-12-16T00:00:00Z".to_string(),
     };
 
@@ -395,4 +396,88 @@ risk_paths = ["src/auth/**"]
             "leaked commit msg: {json}"
         );
     }
+}
+
+#[test]
+fn slice_extractor_skips_reverted_disputes_parses_tsx_and_prefers_target_declarator() {
+    let repo_dir = init_git_repo();
+    let _guard = EnvGuard::new(&[("NIGHTWATCH_DATA_DIR", None)]);
+    let data_dir = _guard.path().join("data");
+
+    fs::create_dir_all(repo_dir.path().join(".nightwatch")).unwrap();
+    fs::create_dir_all(repo_dir.path().join("src")).unwrap();
+    fs::write(
+        repo_dir.path().join(INVARIANTS_REL_PATH),
+        "[layer2]\nenabled = true\nmax_slices = 4\nmax_context_bytes = 4096\nrisk_paths = [\"src/**\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("src/Panel.tsx"),
+        "export function Panel() { return <div>ok</div>; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("src/reverted.ts"),
+        "export function old_fn() { return 1; }\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", "."]);
+    git(repo_dir.path(), &["commit", "-m", "chore: base (#15)"]);
+
+    // Modify Panel.tsx with both a small caller mentioning `verify_auth` and the larger `verify_auth` definition.
+    let big_tsx = r#"export function verify_auth(token: string) {
+  const padded = token.trim();
+  const check1 = padded.length > 5;
+  const check2 = check1 && padded !== "bad";
+  return <div>{check2 ? "ok" : "no"}</div>;
+}
+
+export function tiny_caller() {
+  return verify_auth("abc");
+}
+"#;
+    fs::write(repo_dir.path().join("src/Panel.tsx"), big_tsx).unwrap();
+
+    let repo = GitRepo::open(repo_dir.path()).unwrap();
+    let store = RunStore::open_at(&repo, &data_dir).unwrap();
+    let meta = store.start_or_resume(None, Some("#15")).unwrap();
+    let diff = repo.diff_since(&meta.base_sha, false).unwrap();
+    let cfg = InvariantsConfig::load_from_rev(&repo, &meta.base_sha).unwrap();
+
+    // Dispute on src/reverted.ts (not in diff) + dispute on `verify_auth` without line hint in src/Panel.tsx.
+    let disputes = vec![
+        DisputeEntry::new(
+            "nw-reverted",
+            "fail-open-catch",
+            "src/reverted.ts",
+            Some("old_fn".to_string()),
+            "reverted file excuse",
+        ),
+        DisputeEntry::new(
+            "nw-panel",
+            "fail-open-catch",
+            "src/Panel.tsx",
+            Some("verify_auth".to_string()),
+            "panel excuse",
+        ),
+    ];
+
+    let slices =
+        extract_high_risk_slices(&repo, &meta.base_sha, &diff, &[], &disputes, &cfg).unwrap();
+    assert!(
+        slices.iter().all(|s| s.slice.file != "src/reverted.ts"),
+        "reverted disputed file absent from diff must not be extracted: {slices:?}"
+    );
+    let panel_slice = slices
+        .iter()
+        .find(|s| s.slice.file == "src/Panel.tsx")
+        .expect("Panel.tsx slice");
+    assert!(
+        panel_slice
+            .slice
+            .ast_context
+            .contains("function verify_auth("),
+        "expected verify_auth definition, not tiny_caller: {}",
+        panel_slice.slice.ast_context
+    );
 }

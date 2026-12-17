@@ -491,3 +491,148 @@ bool verify_device(const char* token, char* out, int mode) {
         "stale probe finding should vanish after fix:\n{plain_md}"
     );
 }
+
+#[test]
+fn briefing_deep_projects_in_memory_verdicts_and_probes_on_unstarted_and_closed_runs() {
+    let sandbox = TempDir::new().expect("temp sandbox");
+    let data_dir = sandbox.path().join("nw-data");
+    let cfg_path = write_stub_cli_config(sandbox.path());
+
+    let repo_dir = sandbox.path().join("repo_unstarted_closed");
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    git(&repo_dir, &["init", "-b", "main"]);
+    git(&repo_dir, &["config", "user.name", "Nightwatch Test"]);
+    git(
+        &repo_dir,
+        &["config", "user.email", "test@nightwatch.local"],
+    );
+    fs::create_dir_all(repo_dir.join(".nightwatch")).unwrap();
+    fs::write(
+        repo_dir.join(INVARIANTS_REL_PATH),
+        r#"[layer2]
+enabled = true
+max_slices = 4
+timeout_secs = 15
+risk_paths = ["src/**"]
+
+[probes]
+test_command = "exit 0"
+enable_mutation = true
+max_mutants = 2
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("src/auth.cpp"),
+        "bool verify(int x) { return x == 1; }\n",
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "."]);
+    git(&repo_dir, &["commit", "-m", "chore: seed (#15)"]);
+
+    // Modify working tree without starting a run (`meta.json` absent).
+    fs::write(
+        repo_dir.join("src/auth.cpp"),
+        "bool verify(int x) {\n  if (x == 9) {\n    return true;\n  }\n  return false;\n}\n",
+    )
+    .unwrap();
+
+    let unstarted_out = run_nw(
+        &repo_dir,
+        &data_dir,
+        Some(&cfg_path),
+        &["briefing", "--deep"],
+    );
+    assert!(
+        unstarted_out.status.success(),
+        "briefing --deep failed on unstarted run: {}",
+        String::from_utf8_lossy(&unstarted_out.stderr)
+    );
+    let unstarted_md = String::from_utf8_lossy(&unstarted_out.stdout);
+    assert!(
+        unstarted_md.contains("## Layer 2 Adversarial Verdicts"),
+        "expected Layer 2 verdicts in unstarted `briefing --deep`:\n{unstarted_md}"
+    );
+    assert!(
+        unstarted_md.contains("### Runtime & Mutation Probes")
+            && unstarted_md.contains("probe-surviving-mutant"),
+        "expected Probe summary & surviving mutant in unstarted `briefing --deep`:\n{unstarted_md}"
+    );
+
+    // Ensure unstarted run did not create `meta.json` anywhere under `data_dir`.
+    let has_meta = walk_files(&data_dir).any(|p| p.file_name().is_some_and(|n| n == "meta.json"));
+    assert!(
+        !has_meta,
+        "`briefing --deep` on unstarted run must not create meta.json"
+    );
+
+    // Now start and immediately close a run, leaving closed artifacts untouched.
+    assert!(run_nw(
+        &repo_dir,
+        &data_dir,
+        None,
+        &["run", "start", "--issue", "15"]
+    )
+    .status
+    .success());
+    let plain_active = run_nw(&repo_dir, &data_dir, None, &["briefing"]);
+    assert!(plain_active.status.success());
+    assert!(run_nw(&repo_dir, &data_dir, None, &["resolve", "--close"])
+        .status
+        .success());
+
+    let meta_path = walk_files(&data_dir)
+        .find(|p| p.file_name().is_some_and(|n| n == "meta.json"))
+        .expect("closed meta.json");
+    let run_dir = meta_path.parent().unwrap().to_path_buf();
+    let closed_briefing_before = fs::read_to_string(run_dir.join("briefing.md")).unwrap();
+    let ledger_before = fs::read_to_string(run_dir.join("ledger.jsonl")).unwrap_or_default();
+
+    let closed_out = run_nw(
+        &repo_dir,
+        &data_dir,
+        Some(&cfg_path),
+        &["briefing", "--deep"],
+    );
+    assert!(closed_out.status.success());
+    let closed_md = String::from_utf8_lossy(&closed_out.stdout);
+    assert!(
+        closed_md.contains("## Layer 2 Adversarial Verdicts"),
+        "expected in-memory Layer 2 verdicts on closed run `briefing --deep`:\n{closed_md}"
+    );
+    assert!(
+        closed_md.contains("### Runtime & Mutation Probes"),
+        "expected in-memory Probe summary on closed run `briefing --deep`:\n{closed_md}"
+    );
+    assert_eq!(
+        fs::read_to_string(run_dir.join("briefing.md")).unwrap(),
+        closed_briefing_before,
+        "closed run briefing.md must not be overwritten"
+    );
+    assert_eq!(
+        fs::read_to_string(run_dir.join("ledger.jsonl")).unwrap_or_default(),
+        ledger_before,
+        "closed run ledger must not be appended"
+    );
+}
+
+fn walk_files(dir: &Path) -> Box<dyn Iterator<Item = std::path::PathBuf>> {
+    if !dir.exists() {
+        return Box::new(std::iter::empty());
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&cur) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    Box::new(out.into_iter())
+}
