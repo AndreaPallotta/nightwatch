@@ -1,4 +1,5 @@
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -11,14 +12,36 @@ use crate::run_store::RunStore;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Serves newline-delimited JSON-RPC 2.0 MCP requests over `reader` and `writer`.
-///
-/// Supports `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`
-/// for Nightwatch's 5 agent-governance tools (`nightwatch_list_invariants`,
-/// `nightwatch_log_assumption`, `nightwatch_flag_question`, `nightwatch_check_invariants`,
-/// and `nightwatch_dispute_finding`).
-pub fn serve_stdio(repo: &GitRepo, mut reader: impl BufRead, mut writer: impl Write) -> Result<()> {
+/// Serves newline-delimited JSON-RPC 2.0 MCP requests over `reader` and `writer`
+/// bound to an already-opened [`GitRepo`].
+pub fn serve_stdio(repo: &GitRepo, reader: impl BufRead, writer: impl Write) -> Result<()> {
     let store = RunStore::open(repo)?;
+    let ctx = McpContext::Pinned { repo, store };
+    serve_loop(&ctx, reader, writer)
+}
+
+/// Serves newline-delimited JSON-RPC 2.0 MCP requests over `reader` and `writer`
+/// while deferring [`GitRepo::open`] to `tools/call` time so global MCP harnesses
+/// remain connected even when launched outside a Git repository.
+pub fn serve_stdio_lazy(
+    default_repo_path: PathBuf,
+    reader: impl BufRead,
+    writer: impl Write,
+) -> Result<()> {
+    let ctx = McpContext::Lazy { default_repo_path };
+    serve_loop(&ctx, reader, writer)
+}
+
+enum McpContext<'a> {
+    Pinned { repo: &'a GitRepo, store: RunStore },
+    Lazy { default_repo_path: PathBuf },
+}
+
+fn serve_loop(
+    ctx: &McpContext<'_>,
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+) -> Result<()> {
     let mut line = String::new();
 
     loop {
@@ -32,7 +55,7 @@ pub fn serve_stdio(repo: &GitRepo, mut reader: impl BufRead, mut writer: impl Wr
             continue;
         }
 
-        if let Some(response) = handle_jsonrpc_line(repo, &store, trimmed) {
+        if let Some(response) = handle_jsonrpc_line(ctx, trimmed) {
             serde_json::to_writer(&mut writer, &response)?;
             writer.write_all(b"\n")?;
             writer.flush()?;
@@ -42,7 +65,7 @@ pub fn serve_stdio(repo: &GitRepo, mut reader: impl BufRead, mut writer: impl Wr
     Ok(())
 }
 
-fn handle_jsonrpc_line(repo: &GitRepo, store: &RunStore, raw_line: &str) -> Option<Value> {
+fn handle_jsonrpc_line(ctx: &McpContext<'_>, raw_line: &str) -> Option<Value> {
     let msg: Value = match serde_json::from_str(raw_line) {
         Ok(val) => val,
         Err(err) => {
@@ -94,7 +117,7 @@ fn handle_jsonrpc_line(repo: &GitRepo, store: &RunStore, raw_line: &str) -> Opti
         )),
         "ping" => Some(jsonrpc_ok(req_id, json!({}))),
         "tools/list" => Some(jsonrpc_ok(req_id, json!({ "tools": tool_definitions() }))),
-        "tools/call" => Some(handle_tools_call(repo, store, req_id, obj.get("params"))),
+        "tools/call" => Some(handle_tools_call(ctx, req_id, obj.get("params"))),
         other => Some(jsonrpc_error(
             req_id,
             -32601,
@@ -103,12 +126,7 @@ fn handle_jsonrpc_line(repo: &GitRepo, store: &RunStore, raw_line: &str) -> Opti
     }
 }
 
-fn handle_tools_call(
-    repo: &GitRepo,
-    store: &RunStore,
-    req_id: Value,
-    params: Option<&Value>,
-) -> Value {
+fn handle_tools_call(ctx: &McpContext<'_>, req_id: Value, params: Option<&Value>) -> Value {
     let Some(params_obj) = params.and_then(Value::as_object) else {
         return jsonrpc_error(req_id, -32602, "Invalid params: expected object");
     };
@@ -129,13 +147,69 @@ fn handle_tools_call(
         }
     };
 
+    if !matches!(
+        tool_name,
+        "nightwatch_list_invariants"
+            | "nightwatch_log_assumption"
+            | "nightwatch_flag_question"
+            | "nightwatch_check_invariants"
+            | "nightwatch_dispute_finding"
+    ) {
+        return jsonrpc_error(req_id, -32602, format!("Unknown tool: {tool_name}"));
+    }
+
+    let explicit_repo = match arguments.get("repo") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        Some(_) => {
+            return jsonrpc_error(req_id, -32602, "Invalid params: 'repo' must be a string");
+        }
+    };
+
+    enum TargetRepo<'a> {
+        Borrowed(&'a GitRepo, &'a RunStore),
+        Opened(Box<(GitRepo, RunStore)>),
+    }
+
+    let resolved = match (ctx, explicit_repo) {
+        (McpContext::Pinned { repo, store }, None) => Ok(TargetRepo::Borrowed(repo, store)),
+        (McpContext::Pinned { .. }, Some(path)) => open_repo_and_store(Path::new(path)),
+        (McpContext::Lazy { .. }, Some(path)) => open_repo_and_store(Path::new(path)),
+        (McpContext::Lazy { default_repo_path }, None) => open_repo_and_store(default_repo_path),
+    };
+
+    fn open_repo_and_store<'a>(path: &Path) -> std::result::Result<TargetRepo<'a>, String> {
+        let repo = GitRepo::open(path).map_err(|err| {
+            format!(
+                "No Git repository found at '{}': {err}. Pass a `repo` path argument or launch agy inside a Git project.",
+                path.display()
+            )
+        })?;
+        let store = RunStore::open(&repo)
+            .map_err(|err| format!("Failed to open Nightwatch run store: {err}"))?;
+        Ok(TargetRepo::Opened(Box::new((repo, store))))
+    }
+
+    let target = match resolved {
+        Ok(target) => target,
+        Err(msg) => return tool_error(req_id, msg),
+    };
+
+    let (repo, store): (&GitRepo, &RunStore) = match &target {
+        TargetRepo::Borrowed(r, s) => (r, s),
+        TargetRepo::Opened(boxed) => (&boxed.0, &boxed.1),
+    };
+
     match tool_name {
         "nightwatch_list_invariants" => call_list_invariants(repo, store, req_id),
         "nightwatch_log_assumption" => call_log_assumption(store, req_id, arguments),
         "nightwatch_flag_question" => call_flag_question(store, req_id, arguments),
         "nightwatch_check_invariants" => call_check_invariants(repo, store, req_id, arguments),
         "nightwatch_dispute_finding" => call_dispute_finding(repo, store, req_id, arguments),
-        other => jsonrpc_error(req_id, -32602, format!("Unknown tool: {other}")),
+        _ => unreachable!(),
     }
 }
 
@@ -276,6 +350,21 @@ fn call_list_invariants(repo: &GitRepo, store: &RunStore, req_id: Value) -> Valu
                 "rule_id": "unsafe-block",
                 "severity": "high",
                 "description": "Blocks newly introduced unsafe blocks in Rust unless allowlisted or disputed"
+            },
+            {
+                "rule_id": "cpp-unsafe-buffer-api",
+                "severity": "critical",
+                "description": "Blocks unsafe unbounded C/C++ buffer APIs (gets, strcpy, strcat, sprintf, vsprintf, unbounded %s scanf)"
+            },
+            {
+                "rule_id": "cpp-command-injection",
+                "severity": "critical",
+                "description": "Blocks dynamic command arguments passed to system() or popen() in C/C++"
+            },
+            {
+                "rule_id": "cpp-tls-verify-disabled",
+                "severity": "critical",
+                "description": "Blocks SSL_VERIFY_NONE and disabled libcurl peer/host TLS verification in C/C++"
             }
         ]
     });
@@ -601,21 +690,35 @@ fn resolve_finding_target(
         }
     }
 
-    // If the finding was already disputed earlier in the active run, resolve from the ledger.
+    // If the finding was already disputed earlier in the active run, or recorded by Layer 2 audit,
+    // resolve from the active ledger without re-running external checks.
     let active_run = store.active_meta()?.is_some_and(|m| m.closed_at.is_none());
     if active_run {
-        if let Some(existing) = store
-            .load_ledger()?
+        let ledger = store.load_ledger()?;
+        if let Some(existing) = ledger
             .disputes
-            .into_iter()
+            .iter()
             .rev()
             .find(|d| d.finding_id == finding_id)
         {
             return Ok(Some(ResolvedDisputeTarget {
-                finding_id: existing.finding_id,
-                rule_id: existing.rule_id,
-                file: existing.file,
-                symbol: existing.symbol,
+                finding_id: existing.finding_id.clone(),
+                rule_id: existing.rule_id.clone(),
+                file: existing.file.clone(),
+                symbol: existing.symbol.clone(),
+            }));
+        }
+        if let Some(verdict) = ledger
+            .audit_verdicts
+            .iter()
+            .rev()
+            .find(|v| v.id == finding_id && crate::verifier::verdict_to_finding(v).is_some())
+        {
+            return Ok(Some(ResolvedDisputeTarget {
+                finding_id: verdict.id.clone(),
+                rule_id: crate::verifier::LAYER2_AUDIT_RULE_ID.to_string(),
+                file: verdict.file.clone(),
+                symbol: verdict.symbol.clone(),
             }));
         }
     }
@@ -624,13 +727,19 @@ fn resolve_finding_target(
 }
 
 fn tool_definitions() -> Vec<Value> {
+    let repo_prop = json!({
+        "type": "string",
+        "description": "Optional path inside target Git repository (defaults to server working directory)"
+    });
     vec![
         json!({
             "name": "nightwatch_list_invariants",
             "description": "Returns locked human advisory decisions, commit-hygiene caps, tracker rules, protected paths, allowlists, and hard rules loaded from base_sha.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "repo": repo_prop
+                },
                 "required": []
             }
         }),
@@ -640,6 +749,7 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo_prop,
                     "category": {
                         "type": "string",
                         "description": "Domain category (e.g. 'auth', 'security', 'config', 'api', 'data_model', 'other')"
@@ -671,6 +781,7 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo_prop,
                     "question": {
                         "type": "string",
                         "description": "Question requiring post-run human confirmation"
@@ -703,6 +814,7 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo_prop,
                     "since_ref": {
                         "type": "string",
                         "description": "Optional Git revision or SHA to diff against (defaults to active run base_sha)"
@@ -721,6 +833,7 @@ fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "repo": repo_prop,
                     "finding_id": {
                         "type": "string",
                         "description": "Finding ID (e.g. 'nw-0123456789ab') from nightwatch_check_invariants or pre-commit output"

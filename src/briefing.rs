@@ -9,11 +9,16 @@ use crate::analyzer::{
     count_repo_token_matches, run_scan_with_ledger, symbol_search_ident, RepoTokenQuery,
     TokenMatchKind,
 };
+use crate::config::InvariantsConfig;
 use crate::git::{GitRepo, EMPTY_TREE_SHA};
 use crate::model::{
-    DisputeEntry, Finding, FindingCategory, NightwatchError, QuestionEntry, Result,
+    AuditVerdictEntry, DisputeEntry, Finding, FindingCategory, NightwatchError, ProbeRunEntry,
+    QuestionEntry, Result,
 };
+use crate::probes::{compute_tree_hash, ProbeReport};
 use crate::run_store::{RunLedger, RunStore};
+use crate::verifier::extractor::extract_high_risk_slices;
+use crate::verifier::{verdict_to_finding, AuditReport, SliceVerdict};
 
 /// Diff and commit-volume statistics for a Nightwatch run briefing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +82,10 @@ pub struct Briefing {
     pub stats: BriefingStats,
     pub disputed: Vec<DisputeEntry>,
     pub hard_violations: Vec<RankedFinding>,
+    #[serde(default)]
+    pub layer2_verdicts: Vec<AuditVerdictEntry>,
+    #[serde(default)]
+    pub probe_summary: Option<ProbeRunEntry>,
     pub open_questions: Vec<QuestionEntry>,
     pub assumptions: Vec<BriefingAssumption>,
     pub structural_slop: Vec<RankedFinding>,
@@ -86,7 +95,23 @@ pub struct Briefing {
 /// deduplicates findings by `(rule_id, file, symbol)`, ranks by `severity * blast_radius`,
 /// collapses `>3` entries sharing the same `rule_id`, and pins all disputes at the top.
 pub fn build_briefing(repo: &GitRepo, store: &RunStore) -> Result<Briefing> {
-    let meta = store.active_meta()?;
+    build_briefing_with_deep(repo, store, None, None)
+}
+
+/// Builds a [`Briefing`], optionally projecting in-memory `--deep` audit/probe results when no
+/// active unclosed run ledger is available (e.g., unstarted or already-closed runs).
+pub fn build_briefing_with_deep(
+    repo: &GitRepo,
+    store: &RunStore,
+    deep_audit: Option<&AuditReport>,
+    deep_probe: Option<&ProbeReport>,
+) -> Result<Briefing> {
+    let is_deep = deep_audit.is_some() || deep_probe.is_some();
+    let meta = if is_deep {
+        store.active_meta()?.filter(|m| m.closed_at.is_none())
+    } else {
+        store.active_meta()?
+    };
     let run_id = meta
         .as_ref()
         .map(|m| m.run_id.clone())
@@ -102,6 +127,52 @@ pub fn build_briefing(repo: &GitRepo, store: &RunStore) -> Result<Briefing> {
     };
 
     let report = run_scan_with_ledger(repo, base_sha.clone(), &ledger, false)?;
+    let config = InvariantsConfig::load_from_rev(repo, &base_sha)?;
+    let current_slices = extract_high_risk_slices(
+        repo,
+        &base_sha,
+        &report.diff_files,
+        &report.findings,
+        &ledger.disputes,
+        &config,
+    )?;
+    let current_hashes: HashSet<String> =
+        current_slices.into_iter().map(|s| s.slice_hash).collect();
+    let verdict_source = if meta.is_some() {
+        ledger.audit_verdicts.as_slice()
+    } else {
+        deep_audit.map(|a| a.verdicts.as_slice()).unwrap_or(&[])
+    };
+    let layer2_verdicts = project_active_verdicts(verdict_source, &current_hashes);
+    let probe_summary = if !ledger.probe_results.is_empty() {
+        let current_tree_hash = compute_tree_hash(repo, false)?;
+        ledger
+            .probe_results
+            .iter()
+            .rev()
+            .find(|entry| entry.tree_hash == current_tree_hash)
+            .cloned()
+    } else if let Some(probe) = deep_probe {
+        let current_tree_hash = compute_tree_hash(repo, false)?;
+        if probe.tree_hash == current_tree_hash {
+            Some(ProbeRunEntry {
+                tree_hash: probe.tree_hash.clone(),
+                command: config.probes.test_command.clone().unwrap_or_default(),
+                passed: probe.passed,
+                duration_ms: probe.duration_ms,
+                findings: probe.findings.clone(),
+                mutants_tested: probe.mutants_tested,
+                mutants_killed: probe.mutants_killed,
+                mutation_enabled: config.probes.enable_mutation && probe.mutants_tested > 0,
+                created_at: Utc::now().to_rfc3339(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let repo_name = detect_repo_name(repo);
     let stats = BriefingStats {
         files_changed: report.diff_files.len(),
@@ -111,7 +182,33 @@ pub fn build_briefing(repo: &GitRepo, store: &RunStore) -> Result<Briefing> {
     };
 
     let disputed = deduplicate_disputes(&ledger.disputes);
-    let deduped = deduplicate_findings(report.findings);
+    let mut all_raw_findings = report.findings;
+    for entry in &layer2_verdicts {
+        if let Some(finding) = verdict_to_finding(entry) {
+            let allowlisted = config.allowlist.iter().any(|a| {
+                a.rule_id == finding.rule_id && a.file == finding.file && a.symbol == finding.symbol
+            });
+            let disputed_hit = ledger.disputes.iter().any(|d| d.matches_finding(&finding));
+            if !allowlisted && !disputed_hit {
+                all_raw_findings.push(finding);
+            }
+        }
+    }
+    if let Some(probe) = &probe_summary {
+        for finding in &probe.findings {
+            let allowlisted = finding.rule_id != "probe-test-failure"
+                && config.allowlist.iter().any(|a| {
+                    a.rule_id == finding.rule_id
+                        && a.file == finding.file
+                        && a.symbol == finding.symbol
+                });
+            let disputed_hit = ledger.disputes.iter().any(|d| d.matches_finding(finding));
+            if !allowlisted && !disputed_hit {
+                all_raw_findings.push(finding.clone());
+            }
+        }
+    }
+    let deduped = deduplicate_findings(all_raw_findings);
 
     let mut undisclosed_findings = Vec::new();
     let mut violation_findings = Vec::new();
@@ -161,10 +258,33 @@ pub fn build_briefing(repo: &GitRepo, store: &RunStore) -> Result<Briefing> {
         stats,
         disputed,
         hard_violations,
+        layer2_verdicts,
+        probe_summary,
         open_questions: ledger.questions,
         assumptions,
         structural_slop,
     })
+}
+
+fn project_active_verdicts(
+    recorded: &[AuditVerdictEntry],
+    active_hashes: &HashSet<String>,
+) -> Vec<AuditVerdictEntry> {
+    let mut latest_by_key: HashMap<(String, String, Option<String>), AuditVerdictEntry> =
+        HashMap::new();
+    for entry in recorded {
+        if active_hashes.contains(&entry.slice_hash) {
+            let key = (
+                entry.slice_hash.clone(),
+                entry.file.clone(),
+                entry.symbol.clone(),
+            );
+            latest_by_key.insert(key, entry.clone());
+        }
+    }
+    let mut projected: Vec<AuditVerdictEntry> = latest_by_key.into_values().collect();
+    projected.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.symbol.cmp(&b.symbol)));
+    projected
 }
 
 /// Renders a [`Briefing`] to concise Markdown, optionally prepending Obsidian YAML frontmatter and wikilinks.
@@ -219,6 +339,73 @@ pub fn render_markdown(briefing: &Briefing, obsidian_frontmatter: bool) -> Strin
 
     let _ = writeln!(out, "## Hard Violations\n");
     render_ranked_section(&mut out, &briefing.hard_violations);
+
+    if !briefing.layer2_verdicts.is_empty() {
+        let _ = writeln!(out, "## Layer 2 Adversarial Verdicts\n");
+        for v in &briefing.layer2_verdicts {
+            let sym = v
+                .symbol
+                .as_deref()
+                .map(|s| format!(" `{s}`"))
+                .unwrap_or_default();
+            match &v.verdict {
+                SliceVerdict::Flagged {
+                    severity,
+                    summary,
+                    evidence,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "- [{}] `{}` **flagged** (`{}`{}): {summary} — {evidence}",
+                        severity, v.id, v.file, sym
+                    );
+                }
+                SliceVerdict::ConfirmedSafe { rationale } => {
+                    let _ = writeln!(
+                        out,
+                        "- [safe] `{}` (`{}`{}): {rationale}",
+                        v.id, v.file, sym
+                    );
+                }
+                SliceVerdict::Inconclusive { reason } => {
+                    let _ = writeln!(
+                        out,
+                        "- [inconclusive] `{}` (`{}`{}): {reason}",
+                        v.id, v.file, sym
+                    );
+                }
+            }
+        }
+        out.push('\n');
+    }
+
+    if let Some(probe) = &briefing.probe_summary {
+        let _ = writeln!(out, "### Runtime & Mutation Probes\n");
+        let status_label = if probe.passed { "PASS" } else { "FAIL" };
+        let _ = writeln!(
+            out,
+            "- **Status:** {} (`{}` in {} ms) | **Mutants:** {}/{} killed",
+            status_label,
+            probe.command,
+            probe.duration_ms,
+            probe.mutants_killed,
+            probe.mutants_tested
+        );
+        for f in &probe.findings {
+            let sym = f
+                .symbol
+                .as_deref()
+                .map(|s| format!(" `{s}`"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "- [{}] `{}` **{}**{} (`{}`): {}",
+                f.severity, f.id, f.rule_id, sym, f.file, f.message
+            );
+        }
+        out.push('\n');
+    }
 
     let _ = writeln!(out, "## Open Questions\n");
     if briefing.open_questions.is_empty() {

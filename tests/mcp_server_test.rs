@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use nightwatch::analyzer::{run_scan, ScanReport};
 use nightwatch::config::INVARIANTS_REL_PATH;
 use nightwatch::git::GitRepo;
-use nightwatch::mcp::serve_stdio;
+use nightwatch::mcp::{serve_stdio, serve_stdio_lazy};
 use nightwatch::model::{DisputeEntry, Finding, FindingCategory, Severity};
 use nightwatch::run_store::RunStore;
 use serde_json::{json, Value};
@@ -248,7 +248,7 @@ recorded_at = "2026-12-14T00:00:00Z"
         .iter()
         .filter_map(|r| r["rule_id"].as_str())
         .collect();
-    assert_eq!(hard_rule_ids.len(), 19);
+    assert_eq!(hard_rule_ids.len(), 22);
     for expected in [
         "invariant-tamper",
         "protected-path",
@@ -269,6 +269,9 @@ recorded_at = "2026-12-14T00:00:00Z"
         "jwt-signature-validation-disabled",
         "fail-open-auth",
         "unsafe-block",
+        "cpp-unsafe-buffer-api",
+        "cpp-command-injection",
+        "cpp-tls-verify-disabled",
     ] {
         assert!(
             hard_rule_ids.contains(&expected),
@@ -1179,4 +1182,107 @@ fn mcp_check_invariants_evaluates_commit_size_per_commit_and_preserves_dispute_m
             .len(),
         1
     );
+}
+
+#[test]
+fn mcp_lazy_startup_handles_non_repo_cwd_and_explicit_repo_param() {
+    let _data = DataDirGuard::new();
+    let non_repo = TempDir::new().expect("create non-repo temp dir");
+    let repo_dir = init_git_repo();
+
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "nightwatch_list_invariants",
+                "arguments": {}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "nightwatch_list_invariants",
+                "arguments": {
+                    "repo": repo_dir.path().to_string_lossy()
+                }
+            }
+        }),
+    ];
+
+    let mut input = String::new();
+    for req in &requests {
+        input.push_str(&serde_json::to_string(req).expect("serialize request"));
+        input.push('\n');
+    }
+    let reader = BufReader::new(Cursor::new(input.into_bytes()));
+    let mut output_buf = Vec::new();
+    {
+        let writer = BufWriter::new(&mut output_buf);
+        serve_stdio_lazy(non_repo.path().to_path_buf(), reader, writer)
+            .expect("serve_stdio_lazy must stay alive outside git repos");
+    }
+
+    let output_str = String::from_utf8(output_buf).expect("utf8 output");
+    let resps: Vec<Value> = output_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid json line"))
+        .collect();
+    assert_eq!(
+        resps.len(),
+        5,
+        "expected 5 responses (notification skipped)"
+    );
+    assert_eq!(resps[0]["result"]["serverInfo"]["name"], "nightwatch");
+    assert_eq!(resps[1]["result"], json!({}));
+
+    let tools = resps[2]["result"]["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 5);
+    for tool in tools {
+        assert!(
+            tool["inputSchema"]["properties"].get("repo").is_some(),
+            "tool {} missing optional 'repo' property",
+            tool["name"]
+        );
+    }
+
+    let (missing_repo_payload, missing_repo_err) = parse_tool_payload(&resps[3]);
+    assert!(
+        missing_repo_err,
+        "expected isError=true outside git repo: {missing_repo_payload}"
+    );
+    let err_text = missing_repo_payload["raw"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(
+        err_text.contains("git") && err_text.contains("repo"),
+        "expected actionable git repo error, got: {err_text}"
+    );
+
+    let (explicit_payload, explicit_err) = parse_tool_payload(&resps[4]);
+    assert!(
+        !explicit_err,
+        "explicit repo arg failed: {explicit_payload}"
+    );
+    assert!(explicit_payload["base_sha"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 }

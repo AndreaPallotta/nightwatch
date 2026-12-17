@@ -13,6 +13,7 @@ use crate::config::{AllowlistEntry, DecisionRecord, InvariantsConfig, INVARIANTS
 use crate::git::GitRepo;
 use crate::model::{DisputeEntry, Finding, NightwatchError, QuestionEntry, Result};
 use crate::run_store::{RunLedger, RunStore};
+use crate::verifier::verdict_to_finding;
 
 /// Human resolution action applied to an item surfaced in a Post-Run Briefing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,11 +276,14 @@ pub fn apply_resolutions_with_fix_out(
 
         match action {
             ResolutionAction::ApproveLock { note } => {
-                if resolved.rule_id() == Some("invariant-tamper") {
-                    return Err(NightwatchError::Config(
-                        "Cannot approve/lock 'invariant-tamper': review and commit .nightwatch/invariants.toml directly"
-                            .into(),
-                    ));
+                if matches!(
+                    resolved.rule_id(),
+                    Some("invariant-tamper" | "probe-test-failure")
+                ) {
+                    return Err(NightwatchError::Config(format!(
+                        "Cannot approve/lock '{}': fix the underlying issue and re-verify directly",
+                        resolved.rule_id().unwrap_or_default()
+                    )));
                 }
                 approved_decisions.push(resolved.to_decision_record(note));
             }
@@ -295,11 +299,10 @@ pub fn apply_resolutions_with_fix_out(
                         "Item '{item_id}' is not a rule finding and cannot be added to [[allowlist]] (use ApproveLock or RejectFix instead)"
                     )));
                 };
-                if rule_id == "invariant-tamper" {
-                    return Err(NightwatchError::Config(
-                        "Cannot allowlist 'invariant-tamper': modifications to .nightwatch/invariants.toml are never allowlistable"
-                            .into(),
-                    ));
+                if rule_id == "invariant-tamper" || rule_id == "probe-test-failure" {
+                    return Err(NightwatchError::Config(format!(
+                        "Cannot allowlist '{rule_id}': this rule is never allowlistable"
+                    )));
                 }
                 allowlisted_entries.push(AllowlistEntry {
                     rule_id,
@@ -407,7 +410,16 @@ fn resolve_item_by_id(
             RunLedger::default()
         };
         let report = run_scan_with_ledger(repo, briefing.base_sha.clone(), &ledger, false)?;
-        *fallback_findings = Some(report.findings);
+        let mut combined = report.findings;
+        for v in &briefing.layer2_verdicts {
+            if let Some(f) = verdict_to_finding(v) {
+                combined.push(f);
+            }
+        }
+        if let Some(probe) = &briefing.probe_summary {
+            combined.extend(probe.findings.iter().cloned());
+        }
+        *fallback_findings = Some(combined);
     }
     if let Some(findings) = fallback_findings.as_ref() {
         if let Some(f) = findings.iter().find(|f| f.id == item_id) {

@@ -85,6 +85,58 @@ pub struct AllowlistEntry {
     pub reason: String,
 }
 
+/// Layer 2 isolated adversarial auditor configuration committed at `base_sha`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layer2Config {
+    pub enabled: bool,
+    pub max_slices: usize,
+    pub timeout_secs: u64,
+    pub max_context_bytes: usize,
+    pub run_on_pre_commit: bool,
+    pub risk_paths: Vec<String>,
+}
+
+impl Default for Layer2Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_slices: 8,
+            timeout_secs: 60,
+            max_context_bytes: 12288,
+            run_on_pre_commit: false,
+            risk_paths: Vec::new(),
+        }
+    }
+}
+
+/// Optional runtime and lightweight AST mutation probe configuration committed at `base_sha`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProbesConfig {
+    pub setup_command: Option<String>,
+    pub setup_timeout_secs: u64,
+    pub test_command: Option<String>,
+    pub timeout_secs: u64,
+    pub enable_mutation: bool,
+    pub max_mutants: usize,
+    pub link_paths: Vec<String>,
+}
+
+impl Default for ProbesConfig {
+    fn default() -> Self {
+        Self {
+            setup_command: None,
+            setup_timeout_secs: 300,
+            test_command: None,
+            timeout_secs: 120,
+            enable_mutation: false,
+            max_mutants: 5,
+            link_paths: Vec::new(),
+        }
+    }
+}
+
 /// Committed repository invariants parsed from `.nightwatch/invariants.toml` at `base_sha`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -93,6 +145,8 @@ pub struct InvariantsConfig {
     pub tracker: TrackerConfig,
     pub scope: ScopeConfig,
     pub rules: RulesConfig,
+    pub layer2: Layer2Config,
+    pub probes: ProbesConfig,
     pub decisions: Vec<DecisionRecord>,
     pub allowlist: Vec<AllowlistEntry>,
 }
@@ -146,6 +200,23 @@ protected_paths = []
 
 [rules]
 enable_orphan_exports = false
+
+# [layer2]
+# enabled = true
+# max_slices = 8
+# timeout_secs = 60
+# max_context_bytes = 12288
+# run_on_pre_commit = false
+# risk_paths = ["src/auth/**", "src/crypto/**"]
+
+# [probes]
+# setup_command = "cmake -B build"
+# setup_timeout_secs = 300
+# test_command = "cmake --build build && ctest --test-dir build --output-on-failure"
+# timeout_secs = 120
+# enable_mutation = false
+# max_mutants = 5
+# link_paths = []
 
 # [[decisions]]
 # id = "ADR-001"

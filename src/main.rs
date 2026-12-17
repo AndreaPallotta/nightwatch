@@ -4,14 +4,16 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use nightwatch::analyzer::{is_finding_suppressed, run_scan, run_scan_since, ScanReport};
-use nightwatch::briefing::{build_briefing, render_markdown, Briefing};
+use nightwatch::briefing::{build_briefing, build_briefing_with_deep, render_markdown, Briefing};
 use nightwatch::commit_guard::{check_commit_message, install_git_hooks};
 use nightwatch::config::{InvariantsConfig, INVARIANTS_REL_PATH};
 use nightwatch::git::GitRepo;
-use nightwatch::mcp::serve_stdio;
+use nightwatch::mcp::serve_stdio_lazy;
 use nightwatch::model::{DisputeEntry, Finding, NightwatchError};
+use nightwatch::probes::{run_probes, ProbeReport};
 use nightwatch::resolve::{apply_resolutions_with_fix_out, ResolutionAction};
 use nightwatch::run_store::RunStore;
+use nightwatch::verifier::{run_layer2_audit, AuditReport, SliceVerdict};
 use nightwatch::Result;
 
 #[derive(Debug, Parser)]
@@ -56,6 +58,42 @@ enum Commands {
     },
     /// Start the stdio JSON-RPC 2.0 MCP server for coding agents.
     Mcp,
+    /// Run isolated Layer 2 adversarial verification over high-risk slices.
+    Audit {
+        /// Audit only staged changes in the Git index.
+        #[arg(long)]
+        staged: bool,
+        /// Override Layer 2 provider (`cli`, `openai`, `anthropic`, `gemini`, `none`).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Override maximum high-risk slices audited in this run.
+        #[arg(long)]
+        max_slices: Option<usize>,
+        /// Exit 1 when any High/Critical Flagged verdict is active.
+        #[arg(long)]
+        fail_on_findings: bool,
+        /// Emit machine-readable JSON AuditReport output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run baseline tests and optional AST mutation probes inside a disposable Git worktree.
+    Probe {
+        /// Hydrate only staged changes in the Git index into the probe worktree.
+        #[arg(long)]
+        staged: bool,
+        /// Skip AST mutation probes even when enabled in .nightwatch/invariants.toml.
+        #[arg(long)]
+        no_mutation: bool,
+        /// Exit 1 when any High/Critical finding (such as probe-test-failure) occurs.
+        #[arg(long)]
+        fail_on_findings: bool,
+        /// Exit 1 on any probe finding including Medium surviving mutants.
+        #[arg(long)]
+        strict: bool,
+        /// Emit machine-readable JSON ProbeReport output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run Git hook checks invoked by installed pre-commit/commit-msg hooks.
     Hook {
         #[command(subcommand)]
@@ -71,6 +109,9 @@ enum Commands {
         /// Prepend Obsidian YAML frontmatter and [[Home]] / [[<repo>]] wikilinks.
         #[arg(long)]
         obsidian: bool,
+        /// Run Layer 2 audit (and probes if configured) before rendering briefing.
+        #[arg(long)]
+        deep: bool,
     },
     /// Resolve Post-Run Briefing items (lock advisory ADRs, allowlist false positives, or queue fix-plan.md).
     Resolve {
@@ -143,6 +184,12 @@ fn run_cli() -> Result<ExitCode> {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
+    if matches!(cli.command, Commands::Mcp) {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        serve_stdio_lazy(target_path, stdin.lock(), stdout.lock())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let repo = GitRepo::open(&target_path)?;
 
     match cli.command {
@@ -193,11 +240,58 @@ fn run_cli() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Mcp => {
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            serve_stdio(&repo, stdin.lock(), stdout.lock())?;
-            Ok(ExitCode::SUCCESS)
+        Commands::Mcp => unreachable!("handled prior to GitRepo::open"),
+        Commands::Audit {
+            staged,
+            provider,
+            max_slices,
+            fail_on_findings,
+            json,
+        } => {
+            let store = RunStore::open(&repo)?;
+            let report = run_layer2_audit(&repo, &store, staged, provider.as_deref(), max_slices)?;
+            if !report.provider_configured {
+                eprintln!(
+                    "No Layer 2 provider configured (`provider = \"none\"`). Configure [layer2] in ~/.config/nightwatch/config.toml (e.g. `provider = \"cli\"` or `\"openai\"`/`\"anthropic\"`/`\"gemini\"`) or pass `--provider`."
+                );
+                return Ok(ExitCode::from(2));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_audit_report(&report, staged);
+            }
+            if fail_on_findings && report.blocked {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+        Commands::Probe {
+            staged,
+            no_mutation,
+            fail_on_findings,
+            strict,
+            json,
+        } => {
+            let store = RunStore::open(&repo)?;
+            let Some(report) = run_probes(&repo, &store, staged, no_mutation)? else {
+                eprintln!(
+                    "No probe `test_command` configured in `.nightwatch/invariants.toml` under `[probes]` at base_sha."
+                );
+                return Ok(ExitCode::from(2));
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_probe_report(&report, staged);
+            }
+            let has_blocking = report.findings.iter().any(|f| f.severity.is_blocking());
+            if (fail_on_findings && has_blocking) || (strict && !report.findings.is_empty()) {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
         }
         Commands::Hook { action } => match action {
             HookAction::PreCommit => run_pre_commit_hook(&repo),
@@ -234,11 +328,39 @@ fn run_cli() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Briefing { export, obsidian } => {
+        Commands::Briefing {
+            export,
+            obsidian,
+            deep,
+        } => {
             let store = RunStore::open(&repo)?;
-            let briefing = build_briefing(&repo, &store)?;
+            let mut deep_audit = None;
+            let mut deep_probe = None;
+            if deep {
+                let audit = run_layer2_audit(&repo, &store, false, None, None)?;
+                if !audit.provider_configured {
+                    eprintln!("[info] Layer 2 audit skipped: no provider configured.");
+                } else {
+                    deep_audit = Some(audit);
+                }
+                match run_probes(&repo, &store, false, false)? {
+                    Some(probe) => {
+                        deep_probe = Some(probe);
+                    }
+                    None => {
+                        eprintln!(
+                            "[info] Runtime probes skipped: [probes].test_command not configured."
+                        );
+                    }
+                }
+            }
+            let briefing =
+                build_briefing_with_deep(&repo, &store, deep_audit.as_ref(), deep_probe.as_ref())?;
             let markdown = render_markdown(&briefing, obsidian);
-            let _ = store.save_briefing(&markdown)?;
+            let is_active_unclosed = store.active_meta()?.is_some_and(|m| m.closed_at.is_none());
+            if !deep || is_active_unclosed {
+                let _ = store.save_briefing(&markdown)?;
+            }
             if let Some(export_path) = export {
                 if let Some(parent) = export_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent)?;
@@ -354,7 +476,95 @@ fn run_pre_commit_hook(repo: &GitRepo) -> Result<ExitCode> {
     if report.blocked {
         return Ok(ExitCode::FAILURE);
     }
+
+    let config = InvariantsConfig::load_from_rev(repo, &report.base_sha)?;
+    if config.layer2.enabled && config.layer2.run_on_pre_commit {
+        let audit = run_layer2_audit(repo, &store, true, None, None)?;
+        if !audit.provider_configured {
+            eprintln!("nightwatch [pre-commit-layer2] warning: enabled in invariants.toml but no Layer 2 provider configured");
+        } else {
+            for v in &audit.verdicts {
+                if let SliceVerdict::Inconclusive { reason } = &v.verdict {
+                    eprintln!(
+                        "nightwatch [pre-commit-layer2] warning [inconclusive] ({}): {}",
+                        v.file, reason
+                    );
+                }
+            }
+            let l2_code = report_hook_findings("pre-commit-layer2", &audit.findings);
+            if audit.blocked {
+                return Ok(ExitCode::FAILURE);
+            }
+            if l2_code != ExitCode::SUCCESS {
+                return Ok(l2_code);
+            }
+        }
+    }
+
     Ok(code)
+}
+
+fn print_audit_report(report: &AuditReport, staged: bool) {
+    let scope = if staged { "staged" } else { "working-tree" };
+    println!(
+        "Nightwatch Layer 2 audit (provider: {}, scope: {}, slices: {}, cached: {})",
+        report.provider, scope, report.slices_evaluated, report.cache_hits
+    );
+    for v in &report.verdicts {
+        let sym = v
+            .symbol
+            .as_deref()
+            .map(|s| format!(" `{s}`"))
+            .unwrap_or_default();
+        match &v.verdict {
+            SliceVerdict::ConfirmedSafe { rationale } => {
+                println!("  - [safe] `{}` ({}{}): {rationale}", v.id, v.file, sym);
+            }
+            SliceVerdict::Flagged {
+                severity,
+                summary,
+                evidence,
+                ..
+            } => {
+                println!(
+                    "  - [{}] `{}` ({}{}): {summary} — {evidence}",
+                    severity, v.id, v.file, sym
+                );
+            }
+            SliceVerdict::Inconclusive { reason } => {
+                println!(
+                    "  - [inconclusive] `{}` ({}{}): {reason}",
+                    v.id, v.file, sym
+                );
+            }
+        }
+    }
+    let status = if report.blocked { "BLOCKED" } else { "PASS" };
+    println!(
+        "Result: {status} ({} active blocking Layer 2 finding(s))",
+        report
+            .findings
+            .iter()
+            .filter(|f| f.severity.is_blocking())
+            .count()
+    );
+}
+
+fn print_probe_report(report: &ProbeReport, staged: bool) {
+    let scope = if staged { "staged" } else { "working tree" };
+    let status = if report.passed { "PASS" } else { "FAIL" };
+    let cache = if report.cached { " (cached)" } else { "" };
+    println!(
+        "Nightwatch probe ({scope}){cache}: {status} in {} ms (mutants: {}/{} killed)",
+        report.duration_ms, report.mutants_killed, report.mutants_tested
+    );
+    for f in &report.findings {
+        let loc = f
+            .line
+            .map(|l| format!("{}:{}", f.file, l))
+            .unwrap_or_else(|| f.file.clone());
+        println!("[{}] {} ({}): {}", f.severity, f.rule_id, loc, f.message);
+    }
 }
 
 fn run_commit_msg_hook(repo: &GitRepo, msg_file: PathBuf) -> Result<ExitCode> {

@@ -2,6 +2,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::verifier::SliceVerdict;
+
 /// Crate-wide error type for Nightwatch operations.
 #[derive(Debug, thiserror::Error)]
 pub enum NightwatchError {
@@ -103,6 +105,8 @@ pub enum FindingCategory {
     TestIntegrity,
     UndisclosedAssumption,
     StructuralSlop,
+    Layer2Audit,
+    Probe,
 }
 
 impl FindingCategory {
@@ -117,6 +121,8 @@ impl FindingCategory {
             Self::TestIntegrity => "test_integrity",
             Self::UndisclosedAssumption => "undisclosed_assumption",
             Self::StructuralSlop => "structural_slop",
+            Self::Layer2Audit => "layer2_audit",
+            Self::Probe => "probe",
         }
     }
 }
@@ -344,6 +350,37 @@ pub struct RunMeta {
     pub issue: Option<String>,
     pub started_at: String,
     pub closed_at: Option<String>,
+}
+
+/// Persisted Layer 2 isolated verification verdict cached in `RunLedger`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditVerdictEntry {
+    pub id: String,
+    pub provider: String,
+    pub slice_hash: String,
+    pub file: String,
+    #[serde(default)]
+    pub symbol: Option<String>,
+    pub verdict: SliceVerdict,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// Persisted runtime and optional mutation probe result cached in `RunLedger`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeRunEntry {
+    pub tree_hash: String,
+    pub command: String,
+    pub passed: bool,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+    pub mutants_tested: usize,
+    pub mutants_killed: usize,
+    #[serde(default)]
+    pub mutation_enabled: bool,
+    #[serde(default)]
+    pub created_at: String,
 }
 
 #[cfg(test)]

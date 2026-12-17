@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::adapters::cpp::CppAdapter;
 use crate::adapters::rust_lang::RustAdapter;
 use crate::adapters::typescript::TypeScriptAdapter;
 use crate::config::InvariantsConfig;
@@ -63,6 +64,11 @@ pub trait LanguageAdapter: Send + Sync {
     /// File extensions handled by this adapter (e.g. `[".ts", ".tsx", ".js"]`).
     fn extensions(&self) -> &'static [&'static str];
 
+    /// Optional content filter allowing framework packs to opt in only when relevant.
+    fn applies_to(&self, _path: &Path, _source: &str) -> bool {
+        true
+    }
+
     /// Analyzes a single source file and returns findings plus structural/default signals.
     fn analyze_file(&self, ctx: &FileAnalysisContext<'_>) -> FileSignals;
 }
@@ -71,7 +77,7 @@ pub trait LanguageAdapter: Send + Sync {
 #[derive(Default)]
 pub struct AdapterRegistry {
     adapters: Vec<Box<dyn LanguageAdapter>>,
-    by_ext: HashMap<String, usize>,
+    by_ext: HashMap<String, Vec<usize>>,
 }
 
 impl AdapterRegistry {
@@ -86,17 +92,42 @@ impl AdapterRegistry {
         for ext in adapter.extensions() {
             let normalized = ext.trim_start_matches('.').to_ascii_lowercase();
             if !normalized.is_empty() {
-                self.by_ext.insert(normalized, idx);
+                let entry = self.by_ext.entry(normalized).or_default();
+                if !entry.contains(&idx) {
+                    entry.push(idx);
+                }
             }
         }
         self.adapters.push(adapter);
     }
 
-    /// Looks up the adapter registered for `path`'s extension, if any.
+    /// Looks up the primary adapter registered for `path`'s extension, if any.
     pub fn for_path(&self, path: &Path) -> Option<&dyn LanguageAdapter> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        let idx = *self.by_ext.get(&ext)?;
+        let idx = *self.by_ext.get(&ext)?.first()?;
         Some(self.adapters[idx].as_ref())
+    }
+
+    /// Returns all adapters registered for `path`'s extension whose [`LanguageAdapter::applies_to`]
+    /// predicate returns `true` for `(path, source)`.
+    pub fn all_for_path(&self, path: &Path, source: &str) -> Vec<&dyn LanguageAdapter> {
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+        else {
+            return Vec::new();
+        };
+        let Some(indices) = self.by_ext.get(&ext) else {
+            return Vec::new();
+        };
+        indices
+            .iter()
+            .filter_map(|&idx| {
+                let adapter = self.adapters[idx].as_ref();
+                adapter.applies_to(path, source).then_some(adapter)
+            })
+            .collect()
     }
 
     /// Builds the default v1 adapter registry.
@@ -104,6 +135,13 @@ impl AdapterRegistry {
         let mut registry = Self::new();
         registry.register(Box::new(TypeScriptAdapter));
         registry.register(Box::new(RustAdapter));
+        registry
+    }
+
+    /// Builds the default v2 adapter registry (TS/JS, Rust, C/C++).
+    pub fn default_v2() -> Self {
+        let mut registry = Self::default_v1();
+        registry.register(Box::new(CppAdapter));
         registry
     }
 }
