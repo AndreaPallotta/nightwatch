@@ -3,14 +3,19 @@ pub mod extractor;
 pub mod http_provider;
 pub mod user_config;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use crate::analyzer::run_scan_with_ledger;
 use crate::config::InvariantsConfig;
-use crate::model::{Finding, Result, Severity};
+use crate::git::GitRepo;
+use crate::model::{AuditVerdictEntry, Finding, FindingCategory, Result, Severity};
+use crate::run_store::{RunLedger, RunStore};
 
 use cli_provider::CliSliceVerifier;
+use extractor::extract_high_risk_slices_scoped;
 use http_provider::HttpSliceVerifier;
-use user_config::ResolvedLayer2Provider;
+use user_config::{resolve_layer2_provider, ResolvedLayer2Provider};
 
 /// Isolated high-risk code slice passed to a Layer 2 (v2) [`SliceVerifier`].
 ///
@@ -140,6 +145,171 @@ pub fn build_provider(
             Ok(Box::new(HttpSliceVerifier::new(http.clone(), timeout_secs)))
         }
     }
+}
+
+/// Canonical finding rule ID emitted for Layer 2 adversarial flags.
+pub const LAYER2_AUDIT_RULE_ID: &str = "layer2-audit";
+
+/// Aggregated report produced by [`run_layer2_audit`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub base_sha: String,
+    pub provider: String,
+    pub provider_configured: bool,
+    pub slices_evaluated: usize,
+    pub cache_hits: usize,
+    pub verdicts: Vec<AuditVerdictEntry>,
+    pub findings: Vec<Finding>,
+    pub blocked: bool,
+}
+
+/// Converts a `Flagged` [`AuditVerdictEntry`] into a standard [`Finding`] for hook, briefing, and resolution flows.
+pub fn verdict_to_finding(entry: &AuditVerdictEntry) -> Option<Finding> {
+    let SliceVerdict::Flagged {
+        severity,
+        summary,
+        evidence,
+        recommendation,
+    } = &entry.verdict
+    else {
+        return None;
+    };
+    let mut msg = format!("{summary} — {evidence}");
+    if let Some(rec) = recommendation.as_deref().filter(|s| !s.trim().is_empty()) {
+        msg.push_str(&format!(" (fix: {rec})"));
+    }
+    Some(Finding::new(
+        LAYER2_AUDIT_RULE_ID,
+        &entry.file,
+        entry.symbol.as_deref(),
+        None,
+        *severity,
+        FindingCategory::Layer2Audit,
+        msg,
+    ))
+}
+
+fn provider_cache_key(resolved: &ResolvedLayer2Provider) -> String {
+    match resolved {
+        ResolvedLayer2Provider::Cli(cli) => format!("cli:{}", cli.command.trim()),
+        ResolvedLayer2Provider::Http(http) => format!("{}:{}", http.kind, http.model),
+    }
+}
+
+/// Executes isolated Layer 2 verification over extracted high-risk slices, caching verdicts in `RunLedger`
+/// when an active, unclosed run exists.
+pub fn run_layer2_audit(
+    repo: &GitRepo,
+    store: &RunStore,
+    staged: bool,
+    provider_override: Option<&str>,
+    max_slices_override: Option<usize>,
+) -> Result<AuditReport> {
+    let active_run = store.active_meta()?.filter(|m| m.closed_at.is_none());
+    let base_sha = match &active_run {
+        Some(meta) => meta.base_sha.clone(),
+        None => repo.head_or_empty_tree_sha()?,
+    };
+    let ledger = if active_run.is_some() {
+        store.load_ledger()?
+    } else {
+        RunLedger::default()
+    };
+
+    let mut config = InvariantsConfig::load_from_rev(repo, &base_sha)?;
+    if let Some(cap) = max_slices_override {
+        config.layer2.max_slices = cap;
+    }
+
+    let Some(resolved) = resolve_layer2_provider(provider_override)? else {
+        return Ok(AuditReport {
+            base_sha,
+            provider: "none".to_string(),
+            provider_configured: false,
+            ..AuditReport::default()
+        });
+    };
+
+    let scan_report = run_scan_with_ledger(repo, base_sha.clone(), &ledger, staged)?;
+    let slices = extract_high_risk_slices_scoped(
+        repo,
+        &scan_report.diff_files,
+        &scan_report.findings,
+        &ledger.disputes,
+        &config,
+        staged,
+    )?;
+
+    let provider_key = provider_cache_key(&resolved);
+    let verifier = build_provider(&resolved, config.layer2.timeout_secs)?;
+
+    let mut cache_hits = 0usize;
+    let mut verdicts = Vec::with_capacity(slices.len());
+    let mut findings = Vec::new();
+
+    for extracted in &slices {
+        let cached = ledger
+            .audit_verdicts
+            .iter()
+            .rev()
+            .find(|v| {
+                v.provider == provider_key
+                    && v.slice_hash == extracted.slice_hash
+                    && !matches!(v.verdict, SliceVerdict::Inconclusive { .. })
+            })
+            .cloned();
+
+        let entry = if let Some(hit) = cached {
+            cache_hits += 1;
+            hit
+        } else {
+            let verdict = match verifier.verify(&extracted.slice) {
+                Ok(v) => v,
+                Err(err) => SliceVerdict::Inconclusive {
+                    reason: format!("Layer 2 verifier error: {err}"),
+                },
+            };
+            let entry = AuditVerdictEntry {
+                id: Finding::make_id(
+                    LAYER2_AUDIT_RULE_ID,
+                    &extracted.slice.file,
+                    extracted.slice.symbol.as_deref(),
+                ),
+                provider: provider_key.clone(),
+                slice_hash: extracted.slice_hash.clone(),
+                file: extracted.slice.file.clone(),
+                symbol: extracted.slice.symbol.clone(),
+                verdict,
+                created_at: Utc::now().to_rfc3339(),
+            };
+            let _ = store.append_audit_verdict_if_active(&entry)?;
+            entry
+        };
+
+        if let Some(finding) = verdict_to_finding(&entry) {
+            let allowlisted = config.allowlist.iter().any(|a| {
+                a.rule_id == finding.rule_id && a.file == finding.file && a.symbol == finding.symbol
+            });
+            let disputed = ledger.disputes.iter().any(|d| d.matches_finding(&finding));
+            if !allowlisted && !disputed {
+                findings.push(finding);
+            }
+        }
+        verdicts.push(entry);
+    }
+
+    let blocked = findings.iter().any(|f| f.severity.is_blocking());
+
+    Ok(AuditReport {
+        base_sha,
+        provider: provider_key,
+        provider_configured: true,
+        slices_evaluated: slices.len(),
+        cache_hits,
+        verdicts,
+        findings,
+        blocked,
+    })
 }
 
 #[cfg(test)]

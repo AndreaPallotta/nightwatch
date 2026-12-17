@@ -690,21 +690,35 @@ fn resolve_finding_target(
         }
     }
 
-    // If the finding was already disputed earlier in the active run, resolve from the ledger.
+    // If the finding was already disputed earlier in the active run, or recorded by Layer 2 audit,
+    // resolve from the active ledger without re-running external checks.
     let active_run = store.active_meta()?.is_some_and(|m| m.closed_at.is_none());
     if active_run {
-        if let Some(existing) = store
-            .load_ledger()?
+        let ledger = store.load_ledger()?;
+        if let Some(existing) = ledger
             .disputes
-            .into_iter()
+            .iter()
             .rev()
             .find(|d| d.finding_id == finding_id)
         {
             return Ok(Some(ResolvedDisputeTarget {
-                finding_id: existing.finding_id,
-                rule_id: existing.rule_id,
-                file: existing.file,
-                symbol: existing.symbol,
+                finding_id: existing.finding_id.clone(),
+                rule_id: existing.rule_id.clone(),
+                file: existing.file.clone(),
+                symbol: existing.symbol.clone(),
+            }));
+        }
+        if let Some(verdict) = ledger
+            .audit_verdicts
+            .iter()
+            .rev()
+            .find(|v| v.id == finding_id && crate::verifier::verdict_to_finding(v).is_some())
+        {
+            return Ok(Some(ResolvedDisputeTarget {
+                finding_id: verdict.id.clone(),
+                rule_id: crate::verifier::LAYER2_AUDIT_RULE_ID.to_string(),
+                file: verdict.file.clone(),
+                symbol: verdict.symbol.clone(),
             }));
         }
     }

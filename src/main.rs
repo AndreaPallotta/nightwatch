@@ -12,6 +12,7 @@ use nightwatch::mcp::serve_stdio_lazy;
 use nightwatch::model::{DisputeEntry, Finding, NightwatchError};
 use nightwatch::resolve::{apply_resolutions_with_fix_out, ResolutionAction};
 use nightwatch::run_store::RunStore;
+use nightwatch::verifier::{run_layer2_audit, AuditReport, SliceVerdict};
 use nightwatch::Result;
 
 #[derive(Debug, Parser)]
@@ -56,6 +57,24 @@ enum Commands {
     },
     /// Start the stdio JSON-RPC 2.0 MCP server for coding agents.
     Mcp,
+    /// Run isolated Layer 2 adversarial verification over high-risk slices.
+    Audit {
+        /// Audit only staged changes in the Git index.
+        #[arg(long)]
+        staged: bool,
+        /// Override Layer 2 provider (`cli`, `openai`, `anthropic`, `gemini`, `none`).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Override maximum high-risk slices audited in this run.
+        #[arg(long)]
+        max_slices: Option<usize>,
+        /// Exit 1 when any High/Critical Flagged verdict is active.
+        #[arg(long)]
+        fail_on_findings: bool,
+        /// Emit machine-readable JSON AuditReport output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run Git hook checks invoked by installed pre-commit/commit-msg hooks.
     Hook {
         #[command(subcommand)]
@@ -71,6 +90,9 @@ enum Commands {
         /// Prepend Obsidian YAML frontmatter and [[Home]] / [[<repo>]] wikilinks.
         #[arg(long)]
         obsidian: bool,
+        /// Run Layer 2 audit (and probes if configured) before rendering briefing.
+        #[arg(long)]
+        deep: bool,
     },
     /// Resolve Post-Run Briefing items (lock advisory ADRs, allowlist false positives, or queue fix-plan.md).
     Resolve {
@@ -200,6 +222,32 @@ fn run_cli() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Mcp => unreachable!("handled prior to GitRepo::open"),
+        Commands::Audit {
+            staged,
+            provider,
+            max_slices,
+            fail_on_findings,
+            json,
+        } => {
+            let store = RunStore::open(&repo)?;
+            let report = run_layer2_audit(&repo, &store, staged, provider.as_deref(), max_slices)?;
+            if !report.provider_configured {
+                eprintln!(
+                    "No Layer 2 provider configured (`provider = \"none\"`). Configure [layer2] in ~/.config/nightwatch/config.toml (e.g. `provider = \"cli\"` or `\"openai\"`/`\"anthropic\"`/`\"gemini\"`) or pass `--provider`."
+                );
+                return Ok(ExitCode::from(2));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_audit_report(&report, staged);
+            }
+            if fail_on_findings && report.blocked {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
         Commands::Hook { action } => match action {
             HookAction::PreCommit => run_pre_commit_hook(&repo),
             HookAction::CommitMsg { msg_file } => run_commit_msg_hook(&repo, msg_file),
@@ -235,8 +283,18 @@ fn run_cli() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Briefing { export, obsidian } => {
+        Commands::Briefing {
+            export,
+            obsidian,
+            deep,
+        } => {
             let store = RunStore::open(&repo)?;
+            if deep {
+                let audit = run_layer2_audit(&repo, &store, false, None, None)?;
+                if !audit.provider_configured {
+                    eprintln!("[info] Layer 2 audit skipped: no provider configured.");
+                }
+            }
             let briefing = build_briefing(&repo, &store)?;
             let markdown = render_markdown(&briefing, obsidian);
             let _ = store.save_briefing(&markdown)?;
@@ -355,7 +413,78 @@ fn run_pre_commit_hook(repo: &GitRepo) -> Result<ExitCode> {
     if report.blocked {
         return Ok(ExitCode::FAILURE);
     }
+
+    let config = InvariantsConfig::load_from_rev(repo, &report.base_sha)?;
+    if config.layer2.enabled && config.layer2.run_on_pre_commit {
+        let audit = run_layer2_audit(repo, &store, true, None, None)?;
+        if !audit.provider_configured {
+            eprintln!("nightwatch [pre-commit-layer2] warning: enabled in invariants.toml but no Layer 2 provider configured");
+        } else {
+            for v in &audit.verdicts {
+                if let SliceVerdict::Inconclusive { reason } = &v.verdict {
+                    eprintln!(
+                        "nightwatch [pre-commit-layer2] warning [inconclusive] ({}): {}",
+                        v.file, reason
+                    );
+                }
+            }
+            let l2_code = report_hook_findings("pre-commit-layer2", &audit.findings);
+            if audit.blocked {
+                return Ok(ExitCode::FAILURE);
+            }
+            if l2_code != ExitCode::SUCCESS {
+                return Ok(l2_code);
+            }
+        }
+    }
+
     Ok(code)
+}
+
+fn print_audit_report(report: &AuditReport, staged: bool) {
+    let scope = if staged { "staged" } else { "working-tree" };
+    println!(
+        "Nightwatch Layer 2 audit (provider: {}, scope: {}, slices: {}, cached: {})",
+        report.provider, scope, report.slices_evaluated, report.cache_hits
+    );
+    for v in &report.verdicts {
+        let sym = v
+            .symbol
+            .as_deref()
+            .map(|s| format!(" `{s}`"))
+            .unwrap_or_default();
+        match &v.verdict {
+            SliceVerdict::ConfirmedSafe { rationale } => {
+                println!("  - [safe] `{}` ({}{}): {rationale}", v.id, v.file, sym);
+            }
+            SliceVerdict::Flagged {
+                severity,
+                summary,
+                evidence,
+                ..
+            } => {
+                println!(
+                    "  - [{}] `{}` ({}{}): {summary} — {evidence}",
+                    severity, v.id, v.file, sym
+                );
+            }
+            SliceVerdict::Inconclusive { reason } => {
+                println!(
+                    "  - [inconclusive] `{}` ({}{}): {reason}",
+                    v.id, v.file, sym
+                );
+            }
+        }
+    }
+    let status = if report.blocked { "BLOCKED" } else { "PASS" };
+    println!(
+        "Result: {status} ({} active blocking Layer 2 finding(s))",
+        report
+            .findings
+            .iter()
+            .filter(|f| f.severity.is_blocking())
+            .count()
+    );
 }
 
 fn run_commit_msg_hook(repo: &GitRepo, msg_file: PathBuf) -> Result<ExitCode> {

@@ -13,6 +13,7 @@ use crate::config::{AllowlistEntry, DecisionRecord, InvariantsConfig, INVARIANTS
 use crate::git::GitRepo;
 use crate::model::{DisputeEntry, Finding, NightwatchError, QuestionEntry, Result};
 use crate::run_store::{RunLedger, RunStore};
+use crate::verifier::verdict_to_finding;
 
 /// Human resolution action applied to an item surfaced in a Post-Run Briefing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,7 +408,13 @@ fn resolve_item_by_id(
             RunLedger::default()
         };
         let report = run_scan_with_ledger(repo, briefing.base_sha.clone(), &ledger, false)?;
-        *fallback_findings = Some(report.findings);
+        let mut combined = report.findings;
+        for v in &briefing.layer2_verdicts {
+            if let Some(f) = verdict_to_finding(v) {
+                combined.push(f);
+            }
+        }
+        *fallback_findings = Some(combined);
     }
     if let Some(findings) = fallback_findings.as_ref() {
         if let Some(f) = findings.iter().find(|f| f.id == item_id) {
