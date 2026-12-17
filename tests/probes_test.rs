@@ -460,24 +460,10 @@ link_paths = ["deps/"]
     fs::create_dir_all(repo_dir.path().join("deps")).unwrap();
     fs::write(repo_dir.path().join("deps/ok.txt"), "1").unwrap();
 
-    // Update src/lib.rs with `ok == true` so only `==` and `true` are added lines.
-    fs::write(
-        repo_dir.path().join("src/lib.rs"),
-        "pub fn check(ok: bool) -> bool {\n    ok == true\n}\n",
-    )
-    .unwrap();
-
-    // Stage an executable script (+x) and ensure `.` link_path fails while `deps/` succeeds.
+    // Stage an executable script (+x) on Unix while always staging `src/lib.rs` across platforms.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let script = repo_dir.path().join("run_exec.sh");
-        fs::write(&script, "#!/usr/bin/env sh\nexit 0\n").unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
-        git(repo_dir.path(), &["add", "run_exec.sh", "src/lib.rs"]);
-
         let mut exec_cfg = fs::read_to_string(repo_dir.path().join(INVARIANTS_REL_PATH)).unwrap();
         exec_cfg = exec_cfg.replace(
             "test_command = \"exit 0\"",
@@ -487,16 +473,27 @@ link_paths = ["deps/"]
         git(repo_dir.path(), &["add", INVARIANTS_REL_PATH]);
         git(
             repo_dir.path(),
-            &["commit", "-m", "chore: staged exec script (#15)"],
+            &[
+                "commit",
+                "-m",
+                "chore: point test_command at exec script (#15)",
+            ],
         );
-        // Re-modify src/lib.rs in index vs HEAD so `ok == true` is in diff_since(base_sha, true).
-        fs::write(
-            repo_dir.path().join("src/lib.rs"),
-            "pub fn check(ok: bool, extra: bool) -> bool {\n    ok == true && extra\n}\n",
-        )
-        .unwrap();
-        git(repo_dir.path(), &["add", "src/lib.rs"]);
+
+        let script = repo_dir.path().join("run_exec.sh");
+        fs::write(&script, "#!/usr/bin/env sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        git(repo_dir.path(), &["add", "run_exec.sh"]);
     }
+
+    fs::write(
+        repo_dir.path().join("src/lib.rs"),
+        "pub fn check(ok: bool) -> bool {\n    ok == true\n}\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", "src/lib.rs"]);
 
     let repo = GitRepo::open(repo_dir.path()).unwrap();
     let store = RunStore::open(&repo).unwrap();

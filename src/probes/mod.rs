@@ -519,7 +519,13 @@ fn hydrate_worktree(repo: &GitRepo, wt_path: &Path, staged: bool) -> Result<()> 
             if target.is_dir() {
                 let _ = fs::remove_dir_all(&target);
             }
-            fs::copy(&src, &target)?;
+            let bytes = fs::read(&src)?;
+            fs::write(&target, bytes)?;
+            #[cfg(unix)]
+            {
+                let perms = fs::metadata(&src)?.permissions();
+                fs::set_permissions(&target, perms)?;
+            }
         }
     }
     Ok(())
