@@ -8,6 +8,7 @@ pub mod config;
 pub mod git;
 pub mod mcp;
 pub mod model;
+pub mod probes;
 pub mod resolve;
 pub mod run_store;
 pub mod verifier;
