@@ -264,6 +264,7 @@ link_paths = ["deps"]
     fs::create_dir_all(repo_dir.path().join("unignored_dir")).expect("create unignored_dir");
     fs::write(repo_dir.path().join("unignored_dir/f.txt"), "hi").expect("write unignored");
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut invalid_cases = vec![
         "../escape".to_string(),
         outside_dir.to_string_lossy().into_owned(),

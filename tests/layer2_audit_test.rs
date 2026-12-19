@@ -533,6 +533,12 @@ fn plain_briefing_and_resolve_project_matching_slice_hashes_and_vanish_after_fix
 
 #[test]
 fn audit_executes_uncached_slices_in_parallel_preserving_order() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
     let dir = TempDir::new().unwrap();
     git(dir.path(), &["init", "-b", "main"]);
     git(dir.path(), &["config", "user.name", "Nightwatch Test"]);
@@ -565,53 +571,62 @@ fn audit_executes_uncached_slices_in_parallel_preserving_order() {
         .unwrap();
     }
 
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_srv = Arc::clone(&in_flight);
+    let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+    let server_handle = std::thread::spawn(move || {
+        let mut workers = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let cur_counter = Arc::clone(&in_flight_srv);
+            let max_counter = Arc::clone(&max_in_flight_srv);
+            workers.push(std::thread::spawn(move || {
+                let active = cur_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                max_counter.fetch_max(active, Ordering::SeqCst);
+
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(200));
+
+                let body = r#"{"choices":[{"message":{"content":"{\"verdict\":\"confirmed_safe\",\"rationale\":\"ok\"}"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                cur_counter.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in workers {
+            h.join().unwrap();
+        }
+    });
+
     let _guard = EnvGuard::new(&[("NIGHTWATCH_DATA_DIR", None)]);
     let data_dir = _guard.path().join("data");
-    let cfg_path = _guard.path().join("sleep-cfg.toml");
-    #[cfg(unix)]
-    let (cmd, args_toml) = {
-        let script = _guard.path().join("sleep_stub.sh");
-        fs::write(
-            &script,
-            "#!/usr/bin/env sh\ncat >/dev/null\nsleep 1\nprintf '{\"verdict\":\"confirmed_safe\",\"rationale\":\"ok\"}\\n'\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
-        (script.to_string_lossy().into_owned(), "[]".to_string())
-    };
-    #[cfg(windows)]
-    let (cmd, args_toml) = {
-        let ps = _guard.path().join("sleep_stub.ps1");
-        fs::write(
-            &ps,
-            "$null = [Console]::In.ReadToEnd()\nStart-Sleep -Seconds 1\nWrite-Output '{\"verdict\":\"confirmed_safe\",\"rationale\":\"ok\"}'\n",
-        )
-        .unwrap();
-        (
-            "powershell".to_string(),
-            format!(
-                "[\"-NoProfile\", \"-File\", \"{}\"]",
-                ps.display().to_string().replace('\\', "\\\\")
-            ),
-        )
-    };
+    let cfg_path = _guard.path().join("http-parallel-cfg.toml");
     fs::write(
         &cfg_path,
-        format!("[layer2]\nprovider = \"cli\"\n\n[layer2.cli]\ncommand = \"{cmd}\"\nargs = {args_toml}\n"),
+        format!(
+            "[layer2]\nprovider = \"openai\"\n\n[layer2.http]\nbase_url = \"http://{addr}/v1\"\napi_key = \"test\"\nmodel = \"mock\"\n"
+        ),
     )
     .unwrap();
 
-    let start = std::time::Instant::now();
     let out = Command::new(nw_bin())
         .args(["--repo", dir.path().to_str().unwrap(), "audit", "--json"])
         .env("NIGHTWATCH_DATA_DIR", &data_dir)
         .env("NIGHTWATCH_CONFIG_PATH", &cfg_path)
         .output()
         .unwrap();
-    let elapsed = start.elapsed();
+
+    server_handle.join().unwrap();
 
     assert_eq!(out.status.code(), Some(0));
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -626,9 +641,9 @@ fn audit_executes_uncached_slices_in_parallel_preserving_order() {
         vec!["src/a.cpp", "src/b.cpp", "src/c.cpp", "src/d.cpp"],
         "parallel Layer 2 must preserve deterministic slice order"
     );
+    let observed_max = max_in_flight.load(Ordering::SeqCst);
     assert!(
-        elapsed.as_secs_f64() < 2.9,
-        "expected 4x 1s slices with concurrency=4 to finish in <2.9s, took {:.2}s",
-        elapsed.as_secs_f64()
+        observed_max >= 2,
+        "expected concurrent Layer 2 execution (>= 2 requests in flight), observed max_in_flight={observed_max}"
     );
 }
