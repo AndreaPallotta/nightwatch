@@ -572,3 +572,38 @@ fn rejects_conflicting_base_override_or_issue_when_resuming_active_run() {
     assert_eq!(final_meta.base_sha, c1);
     assert_eq!(final_meta.issue.as_deref(), Some("#42"));
 }
+
+#[test]
+fn defaults_run_store_to_common_git_dir_when_data_dir_unset() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    struct ResetEnv(Option<std::ffi::OsString>);
+    impl Drop for ResetEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("NIGHTWATCH_DATA_DIR", v),
+                None => std::env::remove_var("NIGHTWATCH_DATA_DIR"),
+            }
+        }
+    }
+    let _reset = ResetEnv(std::env::var_os("NIGHTWATCH_DATA_DIR"));
+    std::env::remove_var("NIGHTWATCH_DATA_DIR");
+
+    let repo_dir = init_git_repo();
+    let repo = GitRepo::open(repo_dir.path()).expect("open repo");
+
+    let expected_root = repo.common_git_dir().join("nightwatch");
+    let resolved = RunStore::resolve_data_root_for(&repo).expect("resolve data root for repo");
+    assert_eq!(resolved, expected_root);
+
+    let store = RunStore::open(&repo).expect("open store");
+    assert!(
+        store.run_dir().starts_with(&expected_root),
+        "run_dir {} should live under {}",
+        store.run_dir().display(),
+        expected_root.display()
+    );
+    store
+        .start_or_resume(None, Some("#17"))
+        .expect("start run inside .git/nightwatch");
+    assert!(git(repo_dir.path(), &["status", "--porcelain"]).is_empty());
+}

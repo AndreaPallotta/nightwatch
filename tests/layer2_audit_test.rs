@@ -530,3 +530,105 @@ fn plain_briefing_and_resolve_project_matching_slice_hashes_and_vanish_after_fix
         "stale Layer 2 verdict must vanish after editing file:\n{md_after}"
     );
 }
+
+#[test]
+fn audit_executes_uncached_slices_in_parallel_preserving_order() {
+    let dir = TempDir::new().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "Nightwatch Test"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "test@nightwatch.local"],
+    );
+    fs::create_dir_all(dir.path().join(".nightwatch")).unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join(INVARIANTS_REL_PATH),
+        "[layer2]\nenabled = true\nconcurrency = 4\nmax_slices = 4\ntimeout_secs = 15\nrisk_paths = [\"src/**\"]\n",
+    )
+    .unwrap();
+    for name in ["a.cpp", "b.cpp", "c.cpp", "d.cpp"] {
+        fs::write(
+            dir.path().join("src").join(name),
+            format!("int fn_{}(int x) {{ return x; }}\n", &name[..1]),
+        )
+        .unwrap();
+    }
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "chore: seed (#17)"]);
+
+    for name in ["a.cpp", "b.cpp", "c.cpp", "d.cpp"] {
+        fs::write(
+            dir.path().join("src").join(name),
+            format!("int fn_{}(int x) {{ return x + 1; }}\n", &name[..1]),
+        )
+        .unwrap();
+    }
+
+    let _guard = EnvGuard::new(&[("NIGHTWATCH_DATA_DIR", None)]);
+    let data_dir = _guard.path().join("data");
+    let cfg_path = _guard.path().join("sleep-cfg.toml");
+    #[cfg(unix)]
+    let (cmd, args_toml) = {
+        let script = _guard.path().join("sleep_stub.sh");
+        fs::write(
+            &script,
+            "#!/usr/bin/env sh\ncat >/dev/null\nsleep 1\nprintf '{\"verdict\":\"confirmed_safe\",\"rationale\":\"ok\"}\\n'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        (script.to_string_lossy().into_owned(), "[]".to_string())
+    };
+    #[cfg(windows)]
+    let (cmd, args_toml) = {
+        let ps = _guard.path().join("sleep_stub.ps1");
+        fs::write(
+            &ps,
+            "$null = [Console]::In.ReadToEnd()\nStart-Sleep -Seconds 1\nWrite-Output '{\"verdict\":\"confirmed_safe\",\"rationale\":\"ok\"}'\n",
+        )
+        .unwrap();
+        (
+            "powershell".to_string(),
+            format!(
+                "[\"-NoProfile\", \"-File\", \"{}\"]",
+                ps.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+    };
+    fs::write(
+        &cfg_path,
+        format!("[layer2]\nprovider = \"cli\"\n\n[layer2.cli]\ncommand = \"{cmd}\"\nargs = {args_toml}\n"),
+    )
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let out = Command::new(nw_bin())
+        .args(["--repo", dir.path().to_str().unwrap(), "audit", "--json"])
+        .env("NIGHTWATCH_DATA_DIR", &data_dir)
+        .env("NIGHTWATCH_CONFIG_PATH", &cfg_path)
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files: Vec<&str> = parsed["verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        files,
+        vec!["src/a.cpp", "src/b.cpp", "src/c.cpp", "src/d.cpp"],
+        "parallel Layer 2 must preserve deterministic slice order"
+    );
+    assert!(
+        elapsed.as_secs_f64() < 2.9,
+        "expected 4x 1s slices with concurrency=4 to finish in <2.9s, took {:.2}s",
+        elapsed.as_secs_f64()
+    );
+}

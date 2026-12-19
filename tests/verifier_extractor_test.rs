@@ -135,6 +135,7 @@ link_paths = ["node_modules"]
         Layer2Config {
             enabled: true,
             max_slices: 4,
+            concurrency: 4,
             timeout_secs: 45,
             max_context_bytes: 4096,
             run_on_pre_commit: true,
@@ -151,6 +152,7 @@ link_paths = ["node_modules"]
             enable_mutation: true,
             max_mutants: 3,
             link_paths: vec!["node_modules".to_string()],
+            exclude_globs: Vec::new(),
         }
     );
 
@@ -479,5 +481,64 @@ export function tiny_caller() {
             .contains("function verify_auth("),
         "expected verify_auth definition, not tiny_caller: {}",
         panel_slice.slice.ast_context
+    );
+}
+
+#[test]
+fn slice_extractor_skips_declaration_only_headers_but_keeps_inline_method_headers() {
+    let repo_dir = init_git_repo();
+    let _guard = EnvGuard::new(&[("NIGHTWATCH_DATA_DIR", None)]);
+    let data_dir = _guard.path().join("data");
+
+    fs::create_dir_all(repo_dir.path().join(".nightwatch")).unwrap();
+    fs::create_dir_all(repo_dir.path().join("include/wattguard")).unwrap();
+    fs::write(
+        repo_dir.path().join(INVARIANTS_REL_PATH),
+        "[layer2]\nenabled = true\nmax_slices = 8\nrisk_paths = [\"include/**\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("include/wattguard/api.hpp"),
+        "#pragma once\nint read_watts();\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("include/wattguard/inline_helper.hpp"),
+        "#pragma once\nint inline_add(int a);\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", "."]);
+    git(
+        repo_dir.path(),
+        &["commit", "-m", "chore: seed headers (#17)"],
+    );
+
+    // Pure declaration edit vs header adding an inline function definition body.
+    fs::write(
+        repo_dir.path().join("include/wattguard/api.hpp"),
+        "#pragma once\n#include <optional>\nstruct Snapshot { int watts = 0; };\nstd::optional<Snapshot> read_watts();\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("include/wattguard/inline_helper.hpp"),
+        "#pragma once\ninline int inline_add(int a, int b) { return a + b; }\n",
+    )
+    .unwrap();
+
+    let repo = GitRepo::open(repo_dir.path()).unwrap();
+    let store = RunStore::open_at(&repo, &data_dir).unwrap();
+    let meta = store.start_or_resume(None, Some("#17")).unwrap();
+    let diff = repo.diff_since(&meta.base_sha, false).unwrap();
+    let cfg = InvariantsConfig::load_from_rev(&repo, &meta.base_sha).unwrap();
+
+    let slices = extract_high_risk_slices(&repo, &meta.base_sha, &diff, &[], &[], &cfg).unwrap();
+    let files: Vec<&str> = slices.iter().map(|s| s.slice.file.as_str()).collect();
+    assert!(
+        !files.contains(&"include/wattguard/api.hpp"),
+        "declaration-only header should be skipped from risk_paths: {files:?}"
+    );
+    assert!(
+        files.contains(&"include/wattguard/inline_helper.hpp"),
+        "header with inline function_definition must still be extracted: {files:?}"
     );
 }

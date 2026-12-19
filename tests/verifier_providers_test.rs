@@ -348,3 +348,31 @@ fn http_provider_handles_openai_anthropic_gemini_and_error_fallbacks() {
         Some("gem-key-test")
     );
 }
+
+#[test]
+fn prompt_uses_compact_zero_tool_format_and_parser_tolerates_trailing_braces() {
+    let slice = sample_slice();
+    let prompt = nightwatch::verifier::build_adversarial_prompt(&slice).unwrap();
+    assert!(
+        prompt.contains("Do NOT call any tools"),
+        "prompt should explicitly instruct single-turn no-tool output:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("\n  \"file\":"),
+        "prompt should embed compact JSON rather than multi-line indented JSON:\n{prompt}"
+    );
+
+    let trailing = r#"Here is the audit result:
+{"verdict":"flagged","severity":"high","summary":"Trailing brace bug","evidence":"uses {unchecked} block","recommendation":"add guard"}
+Note: additional context about {foo} is irrelevant."#;
+    let parsed = parse_verdict_json(trailing);
+    assert_eq!(
+        parsed,
+        SliceVerdict::Flagged {
+            severity: Severity::High,
+            summary: "Trailing brace bug".to_string(),
+            evidence: "uses {unchecked} block".to_string(),
+            recommendation: Some("add guard".to_string()),
+        }
+    );
+}
