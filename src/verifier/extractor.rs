@@ -156,6 +156,20 @@ pub fn extract_high_risk_slices_scoped(
         if already_covered {
             continue;
         }
+        if is_cpp_header(&file.path) {
+            let src_opt = if let Some(cached) = source_cache.get(&file.path) {
+                cached.clone()
+            } else {
+                let loaded = crate::analyzer::load_new_source(repo, &file.path, staged_only)?;
+                source_cache.insert(file.path.clone(), loaded.clone());
+                loaded
+            };
+            if let Some(src) = src_opt.as_deref() {
+                if !has_cpp_function_definition(src) {
+                    continue;
+                }
+            }
+        }
         let line_hint = file
             .hunks
             .first()
@@ -433,6 +447,40 @@ fn try_extract_ast_node(
 
     best.and_then(|(_, n)| n.utf8_text(source.as_bytes()).ok())
         .map(str::to_string)
+}
+
+fn is_cpp_header(file_path: &str) -> bool {
+    Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "h" | "hpp" | "hh" | "hxx"
+            )
+        })
+}
+
+fn has_cpp_function_definition(source: &str) -> bool {
+    let mut parser = Parser::new();
+    let lang = Language::from(tree_sitter_cpp::LANGUAGE);
+    if parser.set_language(&lang).is_err() {
+        return true;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return true;
+    };
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "function_definition" {
+            return true;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+    false
 }
 
 fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {

@@ -1,6 +1,6 @@
 [package]
 name = "nightwatch"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Autonomous AI coding-agent verification, commit-hygiene, and assumption-governance CLI and MCP server"
 

@@ -4,14 +4,14 @@ Autonomous AI coding-agent verification, commit-hygiene, and assumption-governan
 
 `nightwatch` runs *alongside* Claude Code, Antigravity CLI (`agy`), and Codex during long unattended runs—enforcing small, issue-linked commits, catching silent catastrophic assumptions and weakened tests deterministically via Tree-sitter, and producing a concise Post-Run Briefing whose decisions lock into `.nightwatch/invariants.toml`.
 
-## Features (v0.2.0)
+## Features (v0.2.1)
 
 - **Tamper-resistant invariant loading:** Analyzers always read `.nightwatch/invariants.toml` from the run's pinned `base_sha` (never the working tree) and flag any modification to `.nightwatch/invariants.toml` as a non-disputable `Critical` (`invariant-tamper`) finding.
-- **External `flock`-safe run store:** Mutable run metadata, JSONL assumption/question/dispute ledgers, Layer 2 verdicts, probe summaries, `briefing.md`, and `fix-plan.md` live outside the repo under `~/.local/share/nightwatch/` (or `$NIGHTWATCH_DATA_DIR`), auto-resumed per worktree + branch.
+- **Sandbox-safe `flock` run store:** Mutable run metadata, JSONL assumption/question/dispute ledgers, Layer 2 verdicts, probe summaries, `briefing.md`, and `fix-plan.md` live inside `.git/nightwatch/` (or `$NIGHTWATCH_DATA_DIR` when explicitly overridden)—untracked and writable inside agent sandboxes, auto-resumed per worktree + branch.
 - **Commit hygiene & pluggable trackers:** Enforces configurable line/file caps and issue/task linkage across GitHub/GitLab (`#123`), regex trackers (`PROJ-42`), and local Markdown task files via `pre-commit` and `commit-msg` hooks.
 - **Tier-1 `LanguageAdapter` analyzers (TS/JS, Rust, C/C++):** Multi-adapter `AdapterRegistry` runs Tree-sitter security-flow, unsafe buffer/command-injection/TLS-bypass, test-integrity (including GoogleTest `DISABLED_`/Catch2 skips), undisclosed-assumption (config/hardware/sysfs/timeout/buffer defaults), and structural-slop checks across **TypeScript/JavaScript**, **Rust**, and **C/C++** (`.c`, `.cpp`, `.cc`, `.cxx`, `.h`, `.hpp`), plus language-agnostic baseline guards.
-- **Isolated Layer 2 Adversarial Auditor (`nightwatch audit`):** Extracts bounded `HighRiskSlice` diffs + AST context + active invariants (zero coding-agent transcripts) and verifies them via **CLI subprocesses** (`claude`, `codex`, `ollama`) or synchronous **HTTP APIs** (`openai`, `anthropic`, `gemini` via `ureq` + `rustls`), with optional opt-in `[layer2].run_on_pre_commit = true` gating and dispute support.
-- **Disposable-Worktree Runtime & AST Mutation Probes (`nightwatch probe`):** Runs tamper-resistant `base_sha` `setup_command` + `test_command` inside an isolated RAII `git worktree` (preserving CWD and routing Rust `CARGO_TARGET_DIR` outside the repo) plus optional single-node Tree-sitter AST mutations (`probe-surviving-mutant`).
+- **Isolated Layer 2 Adversarial Auditor (`nightwatch audit`):** Extracts bounded `HighRiskSlice` diffs + AST context + active invariants (skipping declaration-only C/C++ headers from `risk_paths`, compact JSON, single-turn no-tool prompt, zero coding-agent transcripts) and verifies slices concurrently (`[layer2].concurrency = 4`) via **CLI subprocesses** (`claude`, `codex`, `ollama`, `agy`) or synchronous **HTTP APIs** (`openai`, `anthropic`, `gemini` via `ureq` + `rustls`), with opt-in `[layer2].run_on_pre_commit = true` gating and dispute support.
+- **Disposable-Worktree Runtime & AST Mutation Probes (`nightwatch probe`):** Runs tamper-resistant `base_sha` `setup_command` + `test_command` inside an isolated RAII `git worktree` (preserving CWD, auto-enabling `ccache` + parallel `CMAKE_BUILD_PARALLEL_LEVEL`/`CTEST_PARALLEL_LEVEL` for CMake/Make and routing Rust `CARGO_TARGET_DIR` to probe cache) plus optional added-line Tree-sitter AST mutations (`probe-surviving-mutant`, with `[probes].exclude_globs`).
 - **Global 5-tool stdio MCP server (`nightwatch mcp`):** Works seamlessly even when spawned from a non-Git folder—every tool (`nightwatch_list_invariants`, `nightwatch_log_assumption`, `nightwatch_flag_question`, `nightwatch_check_invariants`, `nightwatch_dispute_finding`) accepts an optional `"repo"` path argument and supports disputing both Layer 1 findings and active Layer 2 `layer2-audit` verdicts.
 - **Post-Run Briefing & Resolution Engine (`nightwatch briefing --deep`):** Optionally executes Layer 2 audit and runtime/mutation probes, ranks deduplicated findings by `severity × blast_radius`, exports Markdown (with Obsidian frontmatter & `[[Wikilinks]]`), locks approved ADRs / allowlists into `.nightwatch/invariants.toml`, and blocks allowlisting `invariant-tamper` or `probe-test-failure`.
 
@@ -149,6 +149,7 @@ enable_orphan_exports = false
 [layer2]
 enabled = false
 max_slices = 8
+concurrency = 4
 timeout_secs = 60
 max_context_bytes = 12288
 run_on_pre_commit = false
@@ -162,6 +163,7 @@ timeout_secs = 120
 enable_mutation = false
 max_mutants = 5
 link_paths = []
+exclude_globs = []
 ```
 
 ### User-Local Layer 2 Config (`~/.config/nightwatch/config.toml` or `$NIGHTWATCH_CONFIG_PATH`)
