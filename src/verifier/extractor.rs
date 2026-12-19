@@ -367,6 +367,25 @@ fn try_extract_ast_node(
         .extension()
         .and_then(|e| e.to_str())?
         .to_ascii_lowercase();
+    if ext == "vue" {
+        let scripts = crate::adapters::frameworks::extract_vue_scripts(source);
+        let blk = scripts
+            .iter()
+            .find(|b| {
+                line_hint.is_some_and(|ln| {
+                    ln >= b.start_line && ln <= b.start_line + b.content.lines().count().max(1)
+                })
+            })
+            .or_else(|| scripts.first())?;
+        let adjusted_hint =
+            line_hint.map(|ln| ln.saturating_sub(blk.start_line.saturating_sub(1)).max(1));
+        let virt = if blk.lang_is_ts {
+            "vue_script.ts"
+        } else {
+            "vue_script.js"
+        };
+        return try_extract_ast_node(virt, &blk.content, symbol, adjusted_hint);
+    }
     let lang = match ext.as_str() {
         "rs" => Language::from(tree_sitter_rust::LANGUAGE),
         "ts" | "mjs" | "cjs" => Language::from(tree_sitter_typescript::LANGUAGE_TYPESCRIPT),

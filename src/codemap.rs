@@ -29,6 +29,7 @@ enum MapLang {
     Cpp,
     Python,
     Go,
+    Vue,
 }
 
 impl MapLang {
@@ -43,6 +44,7 @@ impl MapLang {
             "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
             "py" | "pyi" => Some(Self::Python),
             "go" => Some(Self::Go),
+            "vue" => Some(Self::Vue),
             _ => None,
         }
     }
@@ -57,6 +59,7 @@ impl MapLang {
             Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
             Self::Go => tree_sitter_go::LANGUAGE.into(),
+            Self::Vue => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         }
     }
 }
@@ -139,6 +142,26 @@ pub fn generate_repo_map(
 }
 
 fn extract_map_symbols(source: &str, lang: MapLang) -> Vec<String> {
+    if matches!(lang, MapLang::Vue) {
+        let mut all = Vec::new();
+        for blk in crate::adapters::frameworks::extract_vue_scripts(source) {
+            let sub_lang = if blk.lang_is_ts {
+                MapLang::TypeScript
+            } else {
+                MapLang::JavaScript
+            };
+            all.extend(extract_map_symbols_with_offset(
+                &blk.content,
+                sub_lang,
+                blk.start_line.saturating_sub(1),
+            ));
+        }
+        return all;
+    }
+    extract_map_symbols_with_offset(source, lang, 0)
+}
+
+fn extract_map_symbols_with_offset(source: &str, lang: MapLang, line_offset: usize) -> Vec<String> {
     let mut parser = Parser::new();
     if parser.set_language(&lang.language()).is_err() {
         return Vec::new();
@@ -189,8 +212,8 @@ fn extract_map_symbols(source: &str, lang: MapLang) -> Vec<String> {
             continue;
         }
 
-        let start_line = node.start_position().row + 1;
-        let end_line = node.end_position().row + 1;
+        let start_line = node.start_position().row + 1 + line_offset;
+        let end_line = node.end_position().row + 1 + line_offset;
         let sig = header_signature(node, source);
         if !sig.is_empty() && seen.insert((start_line, sig.clone())) {
             symbols.push(format!("`{sig}` [{start_line}-{end_line}]"));
@@ -301,6 +324,24 @@ fn collect_shrink_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 fn shrink_source(source: &str, lang: MapLang) -> String {
+    if matches!(lang, MapLang::Vue) {
+        let mut out = source.to_string();
+        for blk in crate::adapters::frameworks::extract_vue_scripts(source)
+            .into_iter()
+            .rev()
+        {
+            let sub_lang = if blk.lang_is_ts {
+                MapLang::TypeScript
+            } else {
+                MapLang::JavaScript
+            };
+            let shrunk_blk = shrink_source(&blk.content, sub_lang);
+            if let Some(pos) = out.rfind(&blk.content) {
+                out.replace_range(pos..pos + blk.content.len(), &shrunk_blk);
+            }
+        }
+        return out;
+    }
     let mut parser = Parser::new();
     if parser.set_language(&lang.language()).is_err() {
         return source.to_string();
