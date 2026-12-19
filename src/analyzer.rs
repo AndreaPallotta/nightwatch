@@ -93,11 +93,27 @@ pub(crate) fn run_scan_with_ledger(
     };
 
     for file in &diff_files {
-        if file.is_binary || file.status == DiffStatus::Deleted {
+        if file.is_binary {
             continue;
         }
         let path = Path::new(&file.path);
         if registry.for_path(path).is_none() {
+            continue;
+        }
+        if file.status == DiffStatus::Deleted {
+            if !is_test_source_path(&file.path) {
+                let old_rel = file.old_path.as_deref().unwrap_or(&file.path);
+                if let Some(old_src) = repo.show_file_at_rev(old_rev, Path::new(old_rel))? {
+                    let old_exports =
+                        collect_exports_for_source(&registry, &file.path, &old_src, &config);
+                    raw_findings.extend(collect_breaking_api_findings(
+                        &file.path,
+                        &old_exports,
+                        &[],
+                        true,
+                    ));
+                }
+            }
             continue;
         }
         let Some(new_source) = load_new_source(repo, &file.path, staged_only)? else {
@@ -132,13 +148,27 @@ pub(crate) fn run_scan_with_ledger(
             added_lines: &added_lines,
             config: &config,
         };
+        let mut file_exports = Vec::new();
         for adapter in adapters {
             let signals = adapter.analyze_file(&ctx);
             raw_findings.extend(signals.findings);
             detected_defaults.extend(signals.detected_defaults);
             fingerprints.extend(signals.fingerprints);
-            exports.extend(signals.exports);
+            file_exports.extend(signals.exports);
         }
+        if !is_test_source_path(&file.path) {
+            if let Some(old_src) = old_source.as_deref() {
+                let old_exports =
+                    collect_exports_for_source(&registry, &file.path, old_src, &config);
+                raw_findings.extend(collect_breaking_api_findings(
+                    &file.path,
+                    &old_exports,
+                    &file_exports,
+                    false,
+                ));
+            }
+        }
+        exports.extend(file_exports);
     }
 
     check_undisclosed_assumptions(&detected_defaults, ledger, &mut raw_findings);
@@ -734,6 +764,75 @@ fn accumulate_token_matches(
             counts[idx] += 1;
         }
     }
+}
+
+fn is_test_source_path(file_path: &str) -> bool {
+    let lower = file_path.replace('\\', "/").to_ascii_lowercase();
+    if lower
+        .split('/')
+        .any(|seg| matches!(seg, "test" | "tests" | "__tests__" | "spec"))
+    {
+        return true;
+    }
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    name.contains("_test.")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || name.contains("_spec.")
+}
+
+fn collect_exports_for_source(
+    registry: &AdapterRegistry,
+    file_path: &str,
+    source: &str,
+    config: &InvariantsConfig,
+) -> Vec<ExportSymbol> {
+    let path = Path::new(file_path);
+    let ctx = FileAnalysisContext {
+        file_path,
+        new_source: source,
+        old_source: None,
+        added_lines: &[],
+        config,
+    };
+    let mut out = Vec::new();
+    for adapter in registry.all_for_path(path, source) {
+        out.extend(adapter.analyze_file(&ctx).exports);
+    }
+    out
+}
+
+fn collect_breaking_api_findings(
+    file_path: &str,
+    old_exports: &[ExportSymbol],
+    new_exports: &[ExportSymbol],
+    deleted_file: bool,
+) -> Vec<Finding> {
+    let present: HashSet<&str> = new_exports.iter().map(|e| e.symbol.as_str()).collect();
+    let mut seen_removed = HashSet::new();
+    let mut findings = Vec::new();
+    for exp in old_exports {
+        if !present.contains(exp.symbol.as_str()) && seen_removed.insert(exp.symbol.as_str()) {
+            let reason = if deleted_file {
+                "removed with deleted file"
+            } else {
+                "removed or unexported"
+            };
+            findings.push(Finding::new(
+                "breaking-api-change",
+                file_path,
+                Some(&exp.symbol),
+                Some(exp.line),
+                Severity::Medium,
+                FindingCategory::Scope,
+                format!(
+                    "Public symbol `{}` was {reason} compared to base_sha",
+                    exp.symbol
+                ),
+            ));
+        }
+    }
+    findings
 }
 
 fn is_ident_byte(b: u8) -> bool {

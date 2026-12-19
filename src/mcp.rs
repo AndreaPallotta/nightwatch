@@ -365,6 +365,11 @@ fn call_list_invariants(repo: &GitRepo, store: &RunStore, req_id: Value) -> Valu
                 "rule_id": "cpp-tls-verify-disabled",
                 "severity": "critical",
                 "description": "Blocks SSL_VERIFY_NONE and disabled libcurl peer/host TLS verification in C/C++"
+            },
+            {
+                "rule_id": "breaking-api-change",
+                "severity": "medium",
+                "description": "Flags removed or unexported public symbols compared to base_sha"
             }
         ]
     });
@@ -729,12 +734,12 @@ fn resolve_finding_target(
 fn tool_definitions() -> Vec<Value> {
     let repo_prop = json!({
         "type": "string",
-        "description": "Optional path inside target Git repository (defaults to server working directory)"
+        "description": "Target repo path (default: cwd)"
     });
     vec![
         json!({
             "name": "nightwatch_list_invariants",
-            "description": "Returns locked human advisory decisions, commit-hygiene caps, tracker rules, protected paths, allowlists, and hard rules loaded from base_sha.",
+            "description": "List active invariants, rules, and ADRs from base_sha.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -745,31 +750,31 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "nightwatch_log_assumption",
-            "description": "Logs an implementation assumption or chosen fallback in the external run ledger for human post-run review (non-blocking).",
+            "description": "Log an implementation assumption or fallback for post-run review.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop,
                     "category": {
                         "type": "string",
-                        "description": "Domain category (e.g. 'auth', 'security', 'config', 'api', 'data_model', 'other')"
+                        "description": "Category (auth, security, config, api, data_model, other)"
                     },
                     "summary": {
                         "type": "string",
-                        "description": "Concise summary of the assumption"
+                        "description": "Concise assumption summary"
                     },
                     "files_and_lines": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Affected file:line locations (e.g. ['src/auth.ts:14'])"
+                        "description": "Affected file:line list"
                     },
                     "default_chosen": {
                         "type": "string",
-                        "description": "Concrete default or fallback chosen"
+                        "description": "Chosen default or fallback"
                     },
                     "risk": {
                         "type": "string",
-                        "description": "Risk level or brief impact explanation"
+                        "description": "Risk level or impact"
                     }
                 },
                 "required": ["category", "summary", "files_and_lines", "default_chosen", "risk"]
@@ -777,18 +782,18 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "nightwatch_flag_question",
-            "description": "Flags an explicit open design or security question in the external run ledger while continuing non-blocking work.",
+            "description": "Flag an open design or security question while continuing non-blocking work.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop,
                     "question": {
                         "type": "string",
-                        "description": "Question requiring post-run human confirmation"
+                        "description": "Question for human review"
                     },
                     "default_chosen": {
                         "type": "string",
-                        "description": "Interim behavior implemented pending review"
+                        "description": "Interim behavior implemented"
                     },
                     "alternatives": {
                         "type": "array",
@@ -798,11 +803,11 @@ fn tool_definitions() -> Vec<Value> {
                     "files_and_lines": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Affected file:line locations"
+                        "description": "Affected file:line list"
                     },
                     "risk": {
                         "type": "string",
-                        "description": "Risk level or impact if interim choice is wrong"
+                        "description": "Risk if interim choice is wrong"
                     }
                 },
                 "required": ["question", "default_chosen", "files_and_lines", "risk"]
@@ -810,18 +815,18 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "nightwatch_check_invariants",
-            "description": "Runs deterministic baseline, commit-size, and language-adapter invariant checks against working-tree or staged changes.",
+            "description": "Run deterministic baseline, commit-size, and AST invariant checks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop,
                     "since_ref": {
                         "type": "string",
-                        "description": "Optional Git revision or SHA to diff against (defaults to active run base_sha)"
+                        "description": "Git rev to diff against (default: base_sha)"
                     },
                     "staged_only": {
                         "type": "boolean",
-                        "description": "When true, scans only staged changes in the Git index (matching pre-commit)"
+                        "description": "Scan staged index changes only"
                     }
                 },
                 "required": []
@@ -829,38 +834,38 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "nightwatch_dispute_finding",
-            "description": "Escape hatch for suspected false positives: unblocks ONLY the exact (rule_id, file, symbol) finding and pins the dispute to the top of the post-run briefing.",
+            "description": "Dispute and suppress one exact (rule_id, file, symbol) false positive.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": repo_prop,
                     "finding_id": {
                         "type": "string",
-                        "description": "Finding ID (e.g. 'nw-0123456789ab') from nightwatch_check_invariants or pre-commit output"
+                        "description": "Finding ID (e.g. 'nw-0123456789ab')"
                     },
                     "rule_id": {
                         "type": "string",
-                        "description": "Exact rule_id when disputing by explicit triple"
+                        "description": "Exact rule_id (explicit triple)"
                     },
                     "file": {
                         "type": "string",
-                        "description": "Exact repository-relative file path when disputing by explicit triple"
+                        "description": "Repo-relative file path (explicit triple)"
                     },
                     "symbol": {
                         "type": ["string", "null"],
-                        "description": "Exact symbol name (or null if file-level) when disputing by explicit triple"
+                        "description": "Symbol name or null (explicit triple)"
                     },
                     "reason": {
                         "type": "string",
-                        "description": "Justification for why this specific finding is a false positive or acceptable risk"
+                        "description": "Justification for suppression"
                     },
                     "staged_only": {
                         "type": "boolean",
-                        "description": "Optional: restrict finding_id lookup to staged changes when true or working tree when false"
+                        "description": "Restrict finding_id lookup to staged or working tree"
                     },
                     "since_ref": {
                         "type": "string",
-                        "description": "Optional Git revision to resolve finding_id against"
+                        "description": "Git rev to resolve finding_id against"
                     }
                 },
                 "required": ["reason"]
