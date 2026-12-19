@@ -530,3 +530,120 @@ fn plain_briefing_and_resolve_project_matching_slice_hashes_and_vanish_after_fix
         "stale Layer 2 verdict must vanish after editing file:\n{md_after}"
     );
 }
+
+#[test]
+fn audit_executes_uncached_slices_in_parallel_preserving_order() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "Nightwatch Test"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "test@nightwatch.local"],
+    );
+    fs::create_dir_all(dir.path().join(".nightwatch")).unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join(INVARIANTS_REL_PATH),
+        "[layer2]\nenabled = true\nconcurrency = 4\nmax_slices = 4\ntimeout_secs = 15\nrisk_paths = [\"src/**\"]\n",
+    )
+    .unwrap();
+    for name in ["a.cpp", "b.cpp", "c.cpp", "d.cpp"] {
+        fs::write(
+            dir.path().join("src").join(name),
+            format!("int fn_{}(int x) {{ return x; }}\n", &name[..1]),
+        )
+        .unwrap();
+    }
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "chore: seed (#17)"]);
+
+    for name in ["a.cpp", "b.cpp", "c.cpp", "d.cpp"] {
+        fs::write(
+            dir.path().join("src").join(name),
+            format!("int fn_{}(int x) {{ return x + 1; }}\n", &name[..1]),
+        )
+        .unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_srv = Arc::clone(&in_flight);
+    let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+    let server_handle = std::thread::spawn(move || {
+        let mut workers = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let cur_counter = Arc::clone(&in_flight_srv);
+            let max_counter = Arc::clone(&max_in_flight_srv);
+            workers.push(std::thread::spawn(move || {
+                let active = cur_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                max_counter.fetch_max(active, Ordering::SeqCst);
+
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(200));
+
+                let body = r#"{"choices":[{"message":{"content":"{\"verdict\":\"confirmed_safe\",\"rationale\":\"ok\"}"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                cur_counter.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in workers {
+            h.join().unwrap();
+        }
+    });
+
+    let _guard = EnvGuard::new(&[("NIGHTWATCH_DATA_DIR", None)]);
+    let data_dir = _guard.path().join("data");
+    let cfg_path = _guard.path().join("http-parallel-cfg.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[layer2]\nprovider = \"openai\"\n\n[layer2.http]\nbase_url = \"http://{addr}/v1\"\napi_key = \"test\"\nmodel = \"mock\"\n"
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(nw_bin())
+        .args(["--repo", dir.path().to_str().unwrap(), "audit", "--json"])
+        .env("NIGHTWATCH_DATA_DIR", &data_dir)
+        .env("NIGHTWATCH_CONFIG_PATH", &cfg_path)
+        .output()
+        .unwrap();
+
+    server_handle.join().unwrap();
+
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files: Vec<&str> = parsed["verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        files,
+        vec!["src/a.cpp", "src/b.cpp", "src/c.cpp", "src/d.cpp"],
+        "parallel Layer 2 must preserve deterministic slice order"
+    );
+    let observed_max = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        observed_max >= 2,
+        "expected concurrent Layer 2 execution (>= 2 requests in flight), observed max_in_flight={observed_max}"
+    );
+}

@@ -56,11 +56,11 @@ pub struct RunStore {
 }
 
 impl RunStore {
-    /// Opens (or initializes directory layout for) the external run store corresponding to `repo`.
+    /// Opens (or initializes directory layout for) the run store corresponding to `repo`.
     ///
-    /// Uses `$NIGHTWATCH_DATA_DIR` when set and non-empty, defaulting to `$HOME/.local/share/nightwatch`.
+    /// Uses `$NIGHTWATCH_DATA_DIR` when set and non-empty, defaulting to `<common_git_dir>/nightwatch`.
     pub fn open(repo: &GitRepo) -> Result<Self> {
-        let data_root = Self::resolve_data_root()?;
+        let data_root = Self::resolve_data_root_for(repo)?;
         Self::open_at(repo, &data_root)
     }
 
@@ -120,6 +120,14 @@ impl RunStore {
             meta_path,
             ledger_path,
         })
+    }
+
+    /// Resolves the repository data directory root from `$NIGHTWATCH_DATA_DIR` or `<common_git_dir>/nightwatch`.
+    pub fn resolve_data_root_for(repo: &GitRepo) -> Result<PathBuf> {
+        if let Some(val) = std::env::var_os("NIGHTWATCH_DATA_DIR").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(val));
+        }
+        Ok(repo.common_git_dir().join("nightwatch"))
     }
 
     /// Resolves the external data directory root from `NIGHTWATCH_DATA_DIR` or `$HOME/.local/share/nightwatch`.

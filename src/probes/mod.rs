@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -217,7 +218,7 @@ pub fn run_probes(
     hydrate_worktree(repo, wt.path(), staged)?;
     link_validated_paths(wt.path(), &validated_links)?;
 
-    let cargo_target_dir = resolve_rust_probe_cache(repo, wt.path())?;
+    let probe_envs = resolve_probe_env(repo, wt.path())?;
 
     if let Some(setup_cmd) = probes
         .setup_command
@@ -229,7 +230,7 @@ pub fn run_probes(
             wt.path(),
             setup_cmd,
             Duration::from_secs(probes.setup_timeout_secs.max(1)),
-            cargo_target_dir.as_deref(),
+            &probe_envs,
         )?;
         if !setup_out.passed {
             let duration_ms = total_start.elapsed().as_millis() as u64;
@@ -249,12 +250,7 @@ pub fn run_probes(
     }
 
     let test_timeout = Duration::from_secs(probes.timeout_secs.max(1));
-    let baseline_out = run_shell_command(
-        wt.path(),
-        test_command,
-        test_timeout,
-        cargo_target_dir.as_deref(),
-    )?;
+    let baseline_out = run_shell_command(wt.path(), test_command, test_timeout, &probe_envs)?;
     if !baseline_out.passed {
         let duration_ms = total_start.elapsed().as_millis() as u64;
         let finding = build_test_failure_finding("test_command", test_command, &baseline_out);
@@ -277,7 +273,7 @@ pub fn run_probes(
 
     if run_mutation {
         let diffs = repo.diff_since(&base_sha, staged)?;
-        let all_candidates = collect_mutant_candidates(wt.path(), &diffs)?;
+        let all_candidates = collect_mutant_candidates(wt.path(), &diffs, &probes.exclude_globs)?;
         let selected = select_evenly_spaced(&all_candidates, probes.max_mutants);
 
         for cand in selected {
@@ -295,12 +291,7 @@ pub fn run_probes(
                     original_bytes,
                 };
                 fs::write(&abs_file, &mutated_bytes)?;
-                let run = run_shell_command(
-                    wt.path(),
-                    test_command,
-                    test_timeout,
-                    cargo_target_dir.as_deref(),
-                )?;
+                let run = run_shell_command(wt.path(), test_command, test_timeout, &probe_envs)?;
                 run.passed
             };
 
@@ -701,24 +692,87 @@ fn create_path_link(target: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_rust_probe_cache(repo: &GitRepo, wt_path: &Path) -> Result<Option<PathBuf>> {
-    if !wt_path.join("Cargo.toml").is_file() {
-        return Ok(None);
+fn env_is_unset(name: &str) -> bool {
+    std::env::var_os(name).map(|v| v.is_empty()).unwrap_or(true)
+}
+
+fn find_in_path(binary: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(binary).is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                if dir.join(format!("{binary}.{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
     }
-    let already_set = std::env::var_os("CARGO_TARGET_DIR")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-    if already_set {
-        return Ok(None);
-    }
-    let data_root = RunStore::resolve_data_root()?;
+    false
+}
+
+fn resolve_probe_env(repo: &GitRepo, wt_path: &Path) -> Result<Vec<(String, OsString)>> {
+    let mut envs = Vec::new();
     let repo_hash = short_sha256_hex(&[repo.common_git_dir().to_string_lossy().as_bytes()], 12);
-    let cache_dir = data_root
-        .join("probe-cache")
-        .join(repo_hash)
-        .join("cargo-target");
-    fs::create_dir_all(&cache_dir)?;
-    Ok(Some(cache_dir))
+    let mut cache_base: Option<PathBuf> = None;
+    let mut get_cache_base = || -> Result<PathBuf> {
+        if let Some(p) = &cache_base {
+            return Ok(p.clone());
+        }
+        let root = RunStore::resolve_data_root_for(repo)?
+            .join("probe-cache")
+            .join(&repo_hash);
+        cache_base = Some(root.clone());
+        Ok(root)
+    };
+
+    if wt_path.join("Cargo.toml").is_file() && env_is_unset("CARGO_TARGET_DIR") {
+        let target_dir = get_cache_base()?.join("cargo-target");
+        fs::create_dir_all(&target_dir)?;
+        envs.push(("CARGO_TARGET_DIR".to_string(), target_dir.into_os_string()));
+    }
+
+    if wt_path.join("CMakeLists.txt").is_file() || wt_path.join("Makefile").is_file() {
+        let jobs = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .to_string();
+        if env_is_unset("CMAKE_BUILD_PARALLEL_LEVEL") {
+            envs.push((
+                "CMAKE_BUILD_PARALLEL_LEVEL".to_string(),
+                OsString::from(&jobs),
+            ));
+        }
+        if env_is_unset("CTEST_PARALLEL_LEVEL") {
+            envs.push(("CTEST_PARALLEL_LEVEL".to_string(), OsString::from(&jobs)));
+        }
+        if find_in_path("ccache") {
+            if env_is_unset("CCACHE_DIR") {
+                let ccache_dir = get_cache_base()?.join("ccache");
+                fs::create_dir_all(&ccache_dir)?;
+                envs.push(("CCACHE_DIR".to_string(), ccache_dir.into_os_string()));
+            }
+            if env_is_unset("CMAKE_C_COMPILER_LAUNCHER") {
+                envs.push((
+                    "CMAKE_C_COMPILER_LAUNCHER".to_string(),
+                    OsString::from("ccache"),
+                ));
+            }
+            if env_is_unset("CMAKE_CXX_COMPILER_LAUNCHER") {
+                envs.push((
+                    "CMAKE_CXX_COMPILER_LAUNCHER".to_string(),
+                    OsString::from("ccache"),
+                ));
+            }
+        }
+    }
+
+    Ok(envs)
 }
 
 struct ShellOutcome {
@@ -732,7 +786,7 @@ fn run_shell_command(
     cwd: &Path,
     command: &str,
     timeout: Duration,
-    cargo_target_dir: Option<&Path>,
+    extra_envs: &[(String, OsString)],
 ) -> Result<ShellOutcome> {
     #[cfg(unix)]
     let mut cmd = {
@@ -751,8 +805,8 @@ fn run_shell_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(target_dir) = cargo_target_dir {
-        cmd.env("CARGO_TARGET_DIR", target_dir);
+    for (key, val) in extra_envs {
+        cmd.env(key, val);
     }
 
     let mut child = cmd.spawn()?;

@@ -91,6 +91,7 @@ pub struct AllowlistEntry {
 pub struct Layer2Config {
     pub enabled: bool,
     pub max_slices: usize,
+    pub concurrency: usize,
     pub timeout_secs: u64,
     pub max_context_bytes: usize,
     pub run_on_pre_commit: bool,
@@ -102,6 +103,7 @@ impl Default for Layer2Config {
         Self {
             enabled: false,
             max_slices: 8,
+            concurrency: 4,
             timeout_secs: 60,
             max_context_bytes: 12288,
             run_on_pre_commit: false,
@@ -121,6 +123,7 @@ pub struct ProbesConfig {
     pub enable_mutation: bool,
     pub max_mutants: usize,
     pub link_paths: Vec<String>,
+    pub exclude_globs: Vec<String>,
 }
 
 impl Default for ProbesConfig {
@@ -133,6 +136,7 @@ impl Default for ProbesConfig {
             enable_mutation: false,
             max_mutants: 5,
             link_paths: Vec::new(),
+            exclude_globs: Vec::new(),
         }
     }
 }
@@ -204,6 +208,7 @@ enable_orphan_exports = false
 # [layer2]
 # enabled = true
 # max_slices = 8
+# concurrency = 4
 # timeout_secs = 60
 # max_context_bytes = 12288
 # run_on_pre_commit = false
@@ -217,6 +222,7 @@ enable_orphan_exports = false
 # enable_mutation = false
 # max_mutants = 5
 # link_paths = []
+# exclude_globs = []
 
 # [[decisions]]
 # id = "ADR-001"

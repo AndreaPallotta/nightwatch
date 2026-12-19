@@ -3,6 +3,9 @@ pub mod extractor;
 pub mod http_provider;
 pub mod user_config;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
@@ -69,13 +72,14 @@ pub trait SliceVerifier: Send + Sync {
     fn verify(&self, slice: &HighRiskSlice) -> Result<SliceVerdict>;
 }
 
-/// Builds the adversarial audit prompt containing strictly the [`HighRiskSlice`] JSON.
+/// Builds the adversarial audit prompt containing strictly the compact [`HighRiskSlice`] JSON.
 pub fn build_adversarial_prompt(slice: &HighRiskSlice) -> Result<String> {
-    let slice_json = serde_json::to_string_pretty(slice)?;
+    let slice_json = serde_json::to_string(slice)?;
     Ok(format!(
         "You are an independent adversarial security and invariant auditor.\n\
-Audit ONLY the following isolated HighRiskSlice JSON against its `active_invariants`.\n\
-Do not assume unseen safeguards exist. Reply with ONLY a single raw JSON object (no prose) matching one of:\n\
+IMPORTANT: Do NOT call any tools, read files, inspect the repository, or run shell commands—everything you need is in the JSON below.\n\
+Audit ONLY the isolated HighRiskSlice JSON against `active_invariants` without assuming unseen safeguards.\n\
+Reply in a single turn with ONLY one raw JSON object (no markdown fences, no prose):\n\
 1. {{\"verdict\":\"confirmed_safe\",\"rationale\":\"...\"}}\n\
 2. {{\"verdict\":\"flagged\",\"severity\":\"critical|high|medium|low\",\"summary\":\"...\",\"evidence\":\"...\",\"recommendation\":\"...\"}}\n\
 3. {{\"verdict\":\"inconclusive\",\"reason\":\"...\"}}\n\n\
@@ -103,9 +107,12 @@ pub fn parse_verdict_json(raw: &str) -> SliceVerdict {
         return verdict;
     }
 
-    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
-        if start < end {
-            if let Ok(verdict) = serde_json::from_str::<SliceVerdict>(&stripped[start..=end]) {
+    for (idx, ch) in stripped.char_indices() {
+        if ch == '{' {
+            if let Some(Ok(verdict)) = serde_json::Deserializer::from_str(&stripped[idx..])
+                .into_iter::<SliceVerdict>()
+                .next()
+            {
                 return verdict;
             }
         }
@@ -244,10 +251,10 @@ pub fn run_layer2_audit(
     let verifier = build_provider(&resolved, config.layer2.timeout_secs)?;
 
     let mut cache_hits = 0usize;
-    let mut verdicts = Vec::with_capacity(slices.len());
-    let mut findings = Vec::new();
+    let mut ordered_slots: Vec<Option<(AuditVerdictEntry, bool)>> = vec![None; slices.len()];
+    let mut uncached_indices = Vec::new();
 
-    for extracted in &slices {
+    for (idx, extracted) in slices.iter().enumerate() {
         let cached = ledger
             .audit_verdicts
             .iter()
@@ -259,33 +266,72 @@ pub fn run_layer2_audit(
             })
             .cloned();
 
-        let entry = if let Some(hit) = cached {
+        if let Some(hit) = cached {
             cache_hits += 1;
-            hit
+            ordered_slots[idx] = Some((hit, true));
         } else {
-            let verdict = match verifier.verify(&extracted.slice) {
-                Ok(v) => v,
-                Err(err) => SliceVerdict::Inconclusive {
-                    reason: format!("Layer 2 verifier error: {err}"),
-                },
-            };
-            let entry = AuditVerdictEntry {
-                id: Finding::make_id(
-                    LAYER2_AUDIT_RULE_ID,
-                    &extracted.slice.file,
-                    extracted.slice.symbol.as_deref(),
-                ),
-                provider: provider_key.clone(),
-                slice_hash: extracted.slice_hash.clone(),
-                file: extracted.slice.file.clone(),
-                symbol: extracted.slice.symbol.clone(),
-                verdict,
-                created_at: Utc::now().to_rfc3339(),
-            };
-            let _ = store.append_audit_verdict_if_active(&entry)?;
-            entry
-        };
+            uncached_indices.push(idx);
+        }
+    }
 
+    if !uncached_indices.is_empty() {
+        let worker_count = config.layer2.concurrency.max(1).min(uncached_indices.len());
+        let cursor = AtomicUsize::new(0);
+        let evaluated = Mutex::new(Vec::<(usize, AuditVerdictEntry)>::with_capacity(
+            uncached_indices.len(),
+        ));
+        let slices_ref = &slices;
+        let verifier_ref = verifier.as_ref();
+        let uncached_ref = &uncached_indices;
+        let provider_key_ref = &provider_key;
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                    if pos >= uncached_ref.len() {
+                        break;
+                    }
+                    let slice_idx = uncached_ref[pos];
+                    let extracted = &slices_ref[slice_idx];
+                    let verdict = match verifier_ref.verify(&extracted.slice) {
+                        Ok(v) => v,
+                        Err(err) => SliceVerdict::Inconclusive {
+                            reason: format!("Layer 2 verifier error: {err}"),
+                        },
+                    };
+                    let entry = AuditVerdictEntry {
+                        id: Finding::make_id(
+                            LAYER2_AUDIT_RULE_ID,
+                            &extracted.slice.file,
+                            extracted.slice.symbol.as_deref(),
+                        ),
+                        provider: provider_key_ref.clone(),
+                        slice_hash: extracted.slice_hash.clone(),
+                        file: extracted.slice.file.clone(),
+                        symbol: extracted.slice.symbol.clone(),
+                        verdict,
+                        created_at: Utc::now().to_rfc3339(),
+                    };
+                    evaluated.lock().unwrap().push((slice_idx, entry));
+                });
+            }
+        });
+
+        for (slice_idx, entry) in evaluated.into_inner().unwrap() {
+            ordered_slots[slice_idx] = Some((entry, false));
+        }
+    }
+
+    let mut verdicts = Vec::with_capacity(slices.len());
+    let mut findings = Vec::new();
+    for slot in ordered_slots {
+        let Some((entry, from_cache)) = slot else {
+            continue;
+        };
+        if !from_cache {
+            let _ = store.append_audit_verdict_if_active(&entry)?;
+        }
         if let Some(finding) = verdict_to_finding(&entry) {
             let allowlisted = config.allowlist.iter().any(|a| {
                 a.rule_id == finding.rule_id && a.file == finding.file && a.symbol == finding.symbol

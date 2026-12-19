@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use tree_sitter::{Language, Node, Parser};
 
 use crate::git::{DiffFile, DiffStatus};
@@ -80,13 +81,32 @@ fn is_test_file_path(path: &str) -> bool {
         || name.ends_with("_tests.cpp")
 }
 
+fn build_exclude_matcher(globs: &[String]) -> GlobSet {
+    let mut builder = GlobSetBuilder::new();
+    for raw in globs {
+        let pat = raw.trim();
+        if !pat.is_empty() {
+            if let Ok(g) = Glob::new(pat) {
+                builder.add(g);
+            }
+        }
+    }
+    builder.build().unwrap_or_else(|_| GlobSet::empty())
+}
+
 pub(super) fn collect_mutant_candidates(
     wt_path: &Path,
     diffs: &[DiffFile],
+    exclude_globs: &[String],
 ) -> Result<Vec<MutantCandidate>> {
+    let exclude_matcher = build_exclude_matcher(exclude_globs);
     let mut candidates = Vec::new();
     for diff in diffs {
-        if diff.status == DiffStatus::Deleted || diff.is_binary || is_test_file_path(&diff.path) {
+        if diff.status == DiffStatus::Deleted
+            || diff.is_binary
+            || is_test_file_path(&diff.path)
+            || exclude_matcher.is_match(&diff.path)
+        {
             continue;
         }
         let Some(lang) = Tier1Lang::from_path(&diff.path) else {

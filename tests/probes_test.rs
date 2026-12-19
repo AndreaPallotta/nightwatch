@@ -264,6 +264,7 @@ link_paths = ["deps"]
     fs::create_dir_all(repo_dir.path().join("unignored_dir")).expect("create unignored_dir");
     fs::write(repo_dir.path().join("unignored_dir/f.txt"), "hi").expect("write unignored");
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut invalid_cases = vec![
         "../escape".to_string(),
         outside_dir.to_string_lossy().into_owned(),
@@ -528,4 +529,121 @@ link_paths = ["deps/"]
     );
     let err = run_probes(&repo, &store, false, false).expect_err("`.` link_path must be rejected");
     assert!(err.to_string().contains("link_paths"));
+}
+
+#[test]
+fn probes_exclude_globs_and_export_cmake_parallel_and_ccache_env() {
+    let fake_bin = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let p = fake_bin.path().join("ccache");
+        fs::write(&p, "#!/usr/bin/env sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let p = fake_bin.path().join("ccache.cmd");
+        fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+    }
+    let joined_path = std::env::join_paths(std::iter::once(fake_bin.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let path_str = joined_path.to_string_lossy().into_owned();
+
+    let env_guard = EnvGuard::new_with_data_dir(&[
+        ("CARGO_TARGET_DIR", None),
+        ("CMAKE_BUILD_PARALLEL_LEVEL", None),
+        ("CTEST_PARALLEL_LEVEL", None),
+        ("CCACHE_DIR", None),
+        ("CMAKE_C_COMPILER_LAUNCHER", None),
+        ("CMAKE_CXX_COMPILER_LAUNCHER", None),
+        ("PATH", Some(&path_str)),
+    ]);
+
+    let cargo_toml =
+        "[package]\nname = \"probe_cmake_env\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let base_lib = r#"pub fn kept(x: i32) -> i32 { x }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn verifies_cmake_and_ccache_env() {
+        assert!(!std::env::var("CMAKE_BUILD_PARALLEL_LEVEL").unwrap().is_empty());
+        assert!(!std::env::var("CTEST_PARALLEL_LEVEL").unwrap().is_empty());
+        let ccache_dir = std::env::var("CCACHE_DIR").unwrap();
+        assert!(ccache_dir.contains("probe-cache"), "CCACHE_DIR={ccache_dir}");
+        assert!(std::path::Path::new(&ccache_dir).exists());
+        assert_eq!(std::env::var("CMAKE_C_COMPILER_LAUNCHER").unwrap(), "ccache");
+        assert_eq!(std::env::var("CMAKE_CXX_COMPILER_LAUNCHER").unwrap(), "ccache");
+    }
+}
+"#;
+    let invariants = r#"[probes]
+test_command = "cargo test --offline"
+enable_mutation = true
+max_mutants = 5
+exclude_globs = ["kmod/**"]
+"#;
+    let repo_dir = init_rust_probe_repo(cargo_toml, base_lib, invariants, None);
+    fs::write(
+        repo_dir.path().join("CMakeLists.txt"),
+        "project(sample CXX)\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo_dir.path().join("kmod")).unwrap();
+    fs::write(
+        repo_dir.path().join("kmod/driver.c"),
+        "int drv(int a) { return a == 1; }\n",
+    )
+    .unwrap();
+    git(repo_dir.path(), &["add", "."]);
+    git(
+        repo_dir.path(),
+        &["commit", "-m", "chore: add cmake & kmod (#17)"],
+    );
+
+    // Modify both `kmod/driver.c` (excluded) and `src/lib.rs` (included).
+    fs::write(
+        repo_dir.path().join("kmod/driver.c"),
+        "int drv(int a) {\n  if (a == 42) {\n    return 1;\n  }\n  return 0;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("src/lib.rs"),
+        format!(
+            "pub fn kept_branch(x: i32) -> bool {{\n    x == 7\n}}\n{}",
+            base_lib
+        ),
+    )
+    .unwrap();
+
+    let repo = GitRepo::open(repo_dir.path()).unwrap();
+    let store = RunStore::open(&repo).unwrap();
+    let report = run_probes(&repo, &store, false, false)
+        .expect("run_probes with exclude_globs & CMake")
+        .expect("probe report");
+
+    assert!(
+        report.passed,
+        "env checks should pass: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.file == "src/lib.rs" && f.rule_id == "probe-surviving-mutant"),
+        "expected surviving mutant on src/lib.rs: {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.iter().all(|f| f.file != "kmod/driver.c"),
+        "excluded kmod/driver.c must not be mutated: {:?}",
+        report.findings
+    );
+    drop(env_guard);
 }
