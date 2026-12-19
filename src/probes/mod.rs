@@ -827,8 +827,9 @@ fn run_shell_command(
     };
     #[cfg(windows)]
     let mut cmd = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.args(["/C", command]);
+        c.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
         c
     };
 
