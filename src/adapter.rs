@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::cpp::CppAdapter;
+use crate::adapters::go_lang::GoAdapter;
 use crate::adapters::python::PythonAdapter;
 use crate::adapters::rust_lang::RustAdapter;
 use crate::adapters::typescript::TypeScriptAdapter;
@@ -146,10 +147,11 @@ impl AdapterRegistry {
         registry
     }
 
-    /// Builds the default v3 adapter registry (v2 + Python).
+    /// Builds the default v3 adapter registry (v2 + Python + Go).
     pub fn default_v3() -> Self {
         let mut registry = Self::default_v2();
         registry.register(Box::new(PythonAdapter));
+        registry.register(Box::new(GoAdapter));
         registry
     }
 }
