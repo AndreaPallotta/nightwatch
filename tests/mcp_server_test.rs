@@ -248,7 +248,7 @@ recorded_at = "2026-12-14T00:00:00Z"
         .iter()
         .filter_map(|r| r["rule_id"].as_str())
         .collect();
-    assert_eq!(hard_rule_ids.len(), 30);
+    assert_eq!(hard_rule_ids.len(), 40);
     for expected in [
         "invariant-tamper",
         "protected-path",
@@ -280,6 +280,16 @@ recorded_at = "2026-12-14T00:00:00Z"
         "go-tls-verify-disabled",
         "go-command-injection",
         "go-sql-injection",
+        "react-dangerously-set-inner-html",
+        "frontend-public-secret-env",
+        "react-unsafe-href",
+        "react-unbounded-effect-fetch",
+        "vue-v-html-xss",
+        "vue-unsafe-href",
+        "angular-bypass-security-trust",
+        "angular-inner-html-xss",
+        "angular-fail-open-guard",
+        "angular-subscribe-in-subscribe",
     ] {
         assert!(
             hard_rule_ids.contains(&expected),

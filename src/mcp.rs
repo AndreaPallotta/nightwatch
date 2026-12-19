@@ -405,6 +405,56 @@ fn call_list_invariants(repo: &GitRepo, store: &RunStore, req_id: Value) -> Valu
                 "rule_id": "go-sql-injection",
                 "severity": "critical",
                 "description": "Blocks fmt.Sprintf or concatenated SQL in Go Query/Exec calls"
+            },
+            {
+                "rule_id": "react-dangerously-set-inner-html",
+                "severity": "critical",
+                "description": "Blocks unsanitized dangerouslySetInnerHTML props in React/JSX"
+            },
+            {
+                "rule_id": "frontend-public-secret-env",
+                "severity": "critical",
+                "description": "Blocks sensitive credentials exposed via NEXT_PUBLIC_/VITE_/REACT_APP_/NUXT_PUBLIC_ env vars"
+            },
+            {
+                "rule_id": "react-unsafe-href",
+                "severity": "high",
+                "description": "Blocks javascript: URLs in React JSX href attributes"
+            },
+            {
+                "rule_id": "react-unbounded-effect-fetch",
+                "severity": "medium",
+                "description": "Flags useEffect hooks running network or state updates without a dependency array"
+            },
+            {
+                "rule_id": "vue-v-html-xss",
+                "severity": "critical",
+                "description": "Blocks unsanitized v-html bindings in Vue SFC templates"
+            },
+            {
+                "rule_id": "vue-unsafe-href",
+                "severity": "high",
+                "description": "Blocks javascript: URLs in Vue template href bindings"
+            },
+            {
+                "rule_id": "angular-bypass-security-trust",
+                "severity": "critical",
+                "description": "Blocks DomSanitizer.bypassSecurityTrust* calls in Angular"
+            },
+            {
+                "rule_id": "angular-inner-html-xss",
+                "severity": "high",
+                "description": "Blocks unsanitized [innerHTML] bindings in Angular templates"
+            },
+            {
+                "rule_id": "angular-fail-open-guard",
+                "severity": "high",
+                "description": "Blocks Angular route/auth guards returning of(true) inside catchError"
+            },
+            {
+                "rule_id": "angular-subscribe-in-subscribe",
+                "severity": "medium",
+                "description": "Flags nested .subscribe() calls inside Angular observables"
             }
         ]
     });
