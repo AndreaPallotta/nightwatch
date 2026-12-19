@@ -27,6 +27,7 @@ enum MapLang {
     JavaScript,
     C,
     Cpp,
+    Python,
 }
 
 impl MapLang {
@@ -39,6 +40,7 @@ impl MapLang {
             "js" | "jsx" => Some(Self::JavaScript),
             "c" => Some(Self::C),
             "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
+            "py" | "pyi" => Some(Self::Python),
             _ => None,
         }
     }
@@ -51,6 +53,7 @@ impl MapLang {
             Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Self::C => tree_sitter_c::LANGUAGE.into(),
             Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
         }
     }
 }
@@ -166,6 +169,7 @@ fn extract_map_symbols(source: &str, lang: MapLang) -> Vec<String> {
             | "enum_declaration"
             | "method_definition"
             | "function_definition"
+            | "class_definition"
             | "class_specifier" => true,
             "struct_specifier" | "enum_specifier" => node.child_by_field_name("body").is_some(),
             "declaration" => {
@@ -193,10 +197,16 @@ fn extract_map_symbols(source: &str, lang: MapLang) -> Vec<String> {
 
 fn header_signature(node: Node<'_>, source: &str) -> String {
     let slice = &source[node.start_byte()..node.end_byte()];
-    let cut = slice
-        .find('{')
-        .or_else(|| slice.find('\n'))
-        .unwrap_or(slice.len());
+    let body_cut = node
+        .child_by_field_name("body")
+        .and_then(|b| b.start_byte().checked_sub(node.start_byte()))
+        .filter(|&offset| offset > 0 && offset <= slice.len());
+    let cut = body_cut.unwrap_or_else(|| {
+        slice
+            .find('{')
+            .or_else(|| slice.find('\n'))
+            .unwrap_or(slice.len())
+    });
     let single_line = slice[..cut]
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -334,9 +344,14 @@ fn shrink_source(source: &str, lang: MapLang) -> String {
     }
 
     let mut out = source.to_string();
+    let replacement_body = if matches!(lang, MapLang::Python) {
+        "..."
+    } else {
+        "{ ... }"
+    };
     for (s, e) in filtered.into_iter().rev() {
         if s < e && e <= out.len() {
-            out.replace_range(s..e, "{ ... }");
+            out.replace_range(s..e, replacement_body);
         }
     }
     out

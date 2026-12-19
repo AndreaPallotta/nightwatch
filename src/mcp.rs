@@ -370,6 +370,26 @@ fn call_list_invariants(repo: &GitRepo, store: &RunStore, req_id: Value) -> Valu
                 "rule_id": "breaking-api-change",
                 "severity": "medium",
                 "description": "Flags removed or unexported public symbols compared to base_sha"
+            },
+            {
+                "rule_id": "py-command-injection",
+                "severity": "critical",
+                "description": "Blocks shell=True subprocess, os.system/popen, and eval/exec in Python"
+            },
+            {
+                "rule_id": "py-unsafe-deserialization",
+                "severity": "critical",
+                "description": "Blocks pickle/marshal loads and yaml.load without SafeLoader in Python"
+            },
+            {
+                "rule_id": "py-tls-verify-disabled",
+                "severity": "critical",
+                "description": "Blocks verify=False and unverified SSL contexts in Python"
+            },
+            {
+                "rule_id": "py-sql-injection",
+                "severity": "critical",
+                "description": "Blocks interpolated or formatted SQL strings in Python execute() calls"
             }
         ]
     });

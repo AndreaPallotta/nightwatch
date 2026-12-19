@@ -286,13 +286,15 @@ fn build_risk_matcher(config: &InvariantsConfig) -> globset::GlobSet {
 }
 
 fn is_probable_test_file(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
     lower.contains("/tests/")
         || lower.contains("/test/")
         || lower.contains("__tests__")
         || lower.contains(".test.")
         || lower.contains(".spec.")
         || lower.contains("_test.")
+        || (name.starts_with("test_") && (name.ends_with(".py") || name.ends_with(".pyi")))
 }
 
 fn contains_security_trigger(line: &str) -> bool {
@@ -374,6 +376,7 @@ fn try_extract_ast_node(
         "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => {
             Language::from(tree_sitter_cpp::LANGUAGE)
         }
+        "py" | "pyi" => Language::from(tree_sitter_python::LANGUAGE),
         _ => return None,
     };
 
@@ -393,6 +396,7 @@ fn try_extract_ast_node(
                 | "method_definition"
                 | "arrow_function"
                 | "function_definition"
+                | "class_definition"
                 | "class_specifier"
                 | "struct_specifier"
         );
