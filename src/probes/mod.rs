@@ -173,6 +173,20 @@ pub fn run_probes(
     staged: bool,
     no_mutation: bool,
 ) -> Result<Option<ProbeReport>> {
+    run_probes_with_options(repo, store, staged, no_mutation, 1)
+}
+
+/// Runs runtime test (`flaky_runs` times when `> 1` to catch intermittent failures) and optional
+/// AST mutation probes inside a disposable detached Git worktree.
+///
+/// Returns `Ok(None)` when `[probes].test_command` is unset or empty at `base_sha`.
+pub fn run_probes_with_options(
+    repo: &GitRepo,
+    store: &RunStore,
+    staged: bool,
+    no_mutation: bool,
+    flaky_runs: usize,
+) -> Result<Option<ProbeReport>> {
     let active_meta = store.active_meta()?.filter(|m| m.closed_at.is_none());
     let base_sha = match active_meta.as_ref() {
         Some(meta) => meta.base_sha.clone(),
@@ -193,8 +207,9 @@ pub fn run_probes(
     let validated_links = validate_link_paths(repo, &probes.link_paths)?;
     let tree_hash = compute_tree_hash(repo, staged)?;
     let run_mutation = probes.enable_mutation && !no_mutation;
+    let runs = flaky_runs.max(1);
 
-    if active_meta.is_some() {
+    if active_meta.is_some() && runs == 1 {
         let ledger = store.load_ledger()?;
         if let Some(cached) = ledger.probe_results.iter().rev().find(|entry| {
             entry.tree_hash == tree_hash
@@ -250,10 +265,26 @@ pub fn run_probes(
     }
 
     let test_timeout = Duration::from_secs(probes.timeout_secs.max(1));
-    let baseline_out = run_shell_command(wt.path(), test_command, test_timeout, &probe_envs)?;
-    if !baseline_out.passed {
+    let mut passes = 0usize;
+    let mut last_failure: Option<ShellOutcome> = None;
+    for _ in 0..runs {
+        let out = run_shell_command(wt.path(), test_command, test_timeout, &probe_envs)?;
+        if out.passed {
+            passes += 1;
+        } else {
+            last_failure = Some(out);
+        }
+    }
+    if passes < runs {
         let duration_ms = total_start.elapsed().as_millis() as u64;
-        let finding = build_test_failure_finding("test_command", test_command, &baseline_out);
+        let finding = if passes == 0 {
+            let fail_out = last_failure
+                .as_ref()
+                .expect("passes == 0 implies at least one failed test run");
+            build_test_failure_finding("test_command", test_command, fail_out)
+        } else {
+            build_flaky_test_finding(test_command, passes, runs, last_failure.as_ref())
+        };
         return finish_probe_run(
             store,
             tree_hash,
@@ -796,8 +827,9 @@ fn run_shell_command(
     };
     #[cfg(windows)]
     let mut cmd = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.args(["/C", command]);
+        c.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
         c
     };
 
@@ -885,6 +917,32 @@ fn build_test_failure_finding(phase: &str, command: &str, outcome: &ShellOutcome
     };
     Finding::new(
         "probe-test-failure",
+        "(probe)",
+        Some("(probe)"),
+        None,
+        Severity::High,
+        FindingCategory::Probe,
+        message,
+    )
+}
+
+fn build_flaky_test_finding(
+    command: &str,
+    passes: usize,
+    runs: usize,
+    last_failure: Option<&ShellOutcome>,
+) -> Finding {
+    let tail = last_failure
+        .map(|o| truncate_tail(&o.output, OUTPUT_TAIL_MAX_CHARS))
+        .unwrap_or_default();
+    let detail = format!("Probe test_command `{command}` is flaky: passed {passes}/{runs} runs");
+    let message = if tail.is_empty() {
+        detail
+    } else {
+        format!("{detail}\nLast failure output tail:\n{tail}")
+    };
+    Finding::new(
+        "probe-flaky-test",
         "(probe)",
         Some("(probe)"),
         None,

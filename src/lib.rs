@@ -3,6 +3,7 @@ pub mod adapters;
 pub mod analyzer;
 pub mod baseline;
 pub mod briefing;
+pub mod codemap;
 pub mod commit_guard;
 pub mod config;
 pub mod git;

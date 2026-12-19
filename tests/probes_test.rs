@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 use nightwatch::config::INVARIANTS_REL_PATH;
 use nightwatch::git::GitRepo;
 use nightwatch::model::{FindingCategory, Severity};
-use nightwatch::probes::{compute_tree_hash, run_probes};
+use nightwatch::probes::{compute_tree_hash, run_probes, run_probes_with_options};
 use nightwatch::run_store::RunStore;
 use tempfile::TempDir;
 
@@ -646,4 +646,78 @@ exclude_globs = ["kmod/**"]
         report.findings
     );
     drop(env_guard);
+}
+
+#[test]
+fn probes_flaky_flag_detects_intermittent_test_failure() {
+    let _env_guard = EnvGuard::new_with_data_dir(&[("CARGO_TARGET_DIR", None)]);
+    let counter_dir = TempDir::new().unwrap();
+
+    #[cfg(unix)]
+    let test_cmd = {
+        let counter_file = counter_dir.path().join("flaky_count.txt");
+        let script = counter_dir.path().join("flaky_test.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env sh\nprintf 'x' >> '{}'\ncnt=$(wc -c < '{}')\nif [ \"$cnt\" -eq 2 ]; then\n  echo 'intermittent race!'\n  exit 1\nfi\nexit 0\n",
+                counter_file.display(),
+                counter_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script.to_string_lossy().into_owned()
+    };
+    #[cfg(windows)]
+    let test_cmd = {
+        let step1 = counter_dir.path().join("step1.flag");
+        let step2 = counter_dir.path().join("step2.flag");
+        let script = counter_dir.path().join("flaky_test.cmd");
+        fs::write(
+            &script,
+            format!(
+                "@echo off\r\nif exist \"{}\" exit /b 0\r\nif exist \"{}\" (\r\n  type nul > \"{}\"\r\n  echo intermittent race!\r\n  exit /b 1\r\n)\r\ntype nul > \"{}\"\r\nexit /b 0\r\n",
+                step2.display(),
+                step1.display(),
+                step2.display(),
+                step1.display(),
+            ),
+        )
+        .unwrap();
+        format!("call \"{}\"", script.display())
+    };
+
+    let invariants = format!(
+        "[probes]\ntest_command = \"{}\"\ntimeout_secs = 30\n",
+        test_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let repo_dir = init_rust_probe_repo(
+        "[package]\nname = \"flaky_sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub fn ok() -> bool { true }\n",
+        &invariants,
+        None,
+    );
+    let repo = GitRepo::open(repo_dir.path()).unwrap();
+    let store = RunStore::open(&repo).unwrap();
+
+    let report = run_probes_with_options(&repo, &store, false, true, 3)
+        .expect("run_probes_with_options")
+        .expect("probe report");
+    assert!(!report.passed);
+    let flaky = report
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "probe-flaky-test")
+        .unwrap_or_else(|| {
+            panic!(
+                "expected probe-flaky-test finding, got: {:?}",
+                report.findings
+            )
+        });
+    assert_eq!(flaky.severity, Severity::High);
+    assert!(flaky.message.contains("2/3"));
 }

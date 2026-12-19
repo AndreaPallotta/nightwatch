@@ -248,7 +248,7 @@ recorded_at = "2026-12-14T00:00:00Z"
         .iter()
         .filter_map(|r| r["rule_id"].as_str())
         .collect();
-    assert_eq!(hard_rule_ids.len(), 22);
+    assert_eq!(hard_rule_ids.len(), 23);
     for expected in [
         "invariant-tamper",
         "protected-path",
@@ -257,6 +257,7 @@ recorded_at = "2026-12-14T00:00:00Z"
         "commit-too-large",
         "commit-missing-issue",
         "commit-issue-mismatch",
+        "breaking-api-change",
         "sensitive-unsanitized-sink",
         "skipped-test",
         "assertion-count-drop",
