@@ -28,6 +28,7 @@ enum MapLang {
     C,
     Cpp,
     Python,
+    Go,
 }
 
 impl MapLang {
@@ -41,6 +42,7 @@ impl MapLang {
             "c" => Some(Self::C),
             "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
             "py" | "pyi" => Some(Self::Python),
+            "go" => Some(Self::Go),
             _ => None,
         }
     }
@@ -54,6 +56,7 @@ impl MapLang {
             Self::C => tree_sitter_c::LANGUAGE.into(),
             Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
         }
     }
 }
@@ -168,6 +171,8 @@ fn extract_map_symbols(source: &str, lang: MapLang) -> Vec<String> {
             | "type_alias_declaration"
             | "enum_declaration"
             | "method_definition"
+            | "method_declaration"
+            | "type_declaration"
             | "function_definition"
             | "class_definition"
             | "class_specifier" => true,
@@ -313,6 +318,7 @@ fn shrink_source(source: &str, lang: MapLang) -> String {
                 | "function_definition"
                 | "function_declaration"
                 | "method_definition"
+                | "method_declaration"
                 | "arrow_function"
         ) {
             if let Some(body) = node.child_by_field_name("body") {

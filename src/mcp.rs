@@ -390,6 +390,21 @@ fn call_list_invariants(repo: &GitRepo, store: &RunStore, req_id: Value) -> Valu
                 "rule_id": "py-sql-injection",
                 "severity": "critical",
                 "description": "Blocks interpolated or formatted SQL strings in Python execute() calls"
+            },
+            {
+                "rule_id": "go-tls-verify-disabled",
+                "severity": "critical",
+                "description": "Blocks InsecureSkipVerify: true disabling TLS certificate verification in Go"
+            },
+            {
+                "rule_id": "go-command-injection",
+                "severity": "critical",
+                "description": "Blocks exec.Command/CommandContext dynamic shells or executables in Go"
+            },
+            {
+                "rule_id": "go-sql-injection",
+                "severity": "critical",
+                "description": "Blocks fmt.Sprintf or concatenated SQL in Go Query/Exec calls"
             }
         ]
     });

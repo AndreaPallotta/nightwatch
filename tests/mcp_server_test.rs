@@ -248,7 +248,7 @@ recorded_at = "2026-12-14T00:00:00Z"
         .iter()
         .filter_map(|r| r["rule_id"].as_str())
         .collect();
-    assert_eq!(hard_rule_ids.len(), 27);
+    assert_eq!(hard_rule_ids.len(), 30);
     for expected in [
         "invariant-tamper",
         "protected-path",
@@ -277,6 +277,9 @@ recorded_at = "2026-12-14T00:00:00Z"
         "py-unsafe-deserialization",
         "py-tls-verify-disabled",
         "py-sql-injection",
+        "go-tls-verify-disabled",
+        "go-command-injection",
+        "go-sql-injection",
     ] {
         assert!(
             hard_rule_ids.contains(&expected),

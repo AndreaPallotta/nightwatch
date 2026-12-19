@@ -377,6 +377,7 @@ fn try_extract_ast_node(
             Language::from(tree_sitter_cpp::LANGUAGE)
         }
         "py" | "pyi" => Language::from(tree_sitter_python::LANGUAGE),
+        "go" => Language::from(tree_sitter_go::LANGUAGE),
         _ => return None,
     };
 
@@ -394,6 +395,8 @@ fn try_extract_ast_node(
                 | "impl_item"
                 | "function_declaration"
                 | "method_definition"
+                | "method_declaration"
+                | "type_declaration"
                 | "arrow_function"
                 | "function_definition"
                 | "class_definition"

@@ -28,6 +28,7 @@ enum Tier1Lang {
     C,
     Cpp,
     Python,
+    Go,
 }
 
 impl Tier1Lang {
@@ -44,6 +45,7 @@ impl Tier1Lang {
             "c" => Some(Self::C),
             "cpp" | "cc" | "cxx" | "h" | "hpp" => Some(Self::Cpp),
             "py" => Some(Self::Python),
+            "go" => Some(Self::Go),
             _ => None,
         }
     }
@@ -57,6 +59,7 @@ impl Tier1Lang {
             Self::C => tree_sitter_c::LANGUAGE.into(),
             Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
         }
     }
 }
@@ -83,6 +86,7 @@ fn is_test_file_path(path: &str) -> bool {
         || name.ends_with("_test.cc")
         || name.ends_with("_tests.cpp")
         || name.ends_with("_test.py")
+        || name.ends_with("_test.go")
         || (name.starts_with("test_") && name.ends_with(".py"))
 }
 
@@ -271,7 +275,8 @@ fn enclosing_symbol(node: Node<'_>, source: &str) -> Option<String> {
             "function_item"
             | "function_definition"
             | "function_declaration"
-            | "method_definition" => {
+            | "method_definition"
+            | "method_declaration" => {
                 if let Some(name_node) = ancestor
                     .child_by_field_name("name")
                     .or_else(|| ancestor.child_by_field_name("declarator"))
