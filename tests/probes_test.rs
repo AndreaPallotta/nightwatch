@@ -652,10 +652,10 @@ exclude_globs = ["kmod/**"]
 fn probes_flaky_flag_detects_intermittent_test_failure() {
     let _env_guard = EnvGuard::new_with_data_dir(&[("CARGO_TARGET_DIR", None)]);
     let counter_dir = TempDir::new().unwrap();
-    let counter_file = counter_dir.path().join("flaky_count.txt");
 
     #[cfg(unix)]
     let test_cmd = {
+        let counter_file = counter_dir.path().join("flaky_count.txt");
         let script = counter_dir.path().join("flaky_test.sh");
         fs::write(
             &script,
@@ -674,17 +674,21 @@ fn probes_flaky_flag_detects_intermittent_test_failure() {
     };
     #[cfg(windows)]
     let test_cmd = {
-        let ps = counter_dir.path().join("flaky_test.ps1");
+        let step1 = counter_dir.path().join("step1.flag");
+        let step2 = counter_dir.path().join("step2.flag");
+        let script = counter_dir.path().join("flaky_test.cmd");
         fs::write(
-            &ps,
+            &script,
             format!(
-                "Add-Content -NoNewline -Path '{}' -Value 'x'\n$len = (Get-Item '{}').Length\nif ($len -eq 2) {{ Write-Output 'intermittent race!'; exit 1 }}\nexit 0\n",
-                counter_file.display(),
-                counter_file.display()
+                "@echo off\r\nif exist \"{}\" exit /b 0\r\nif exist \"{}\" (\r\n  type nul > \"{}\"\r\n  echo intermittent race!\r\n  exit /b 1\r\n)\r\ntype nul > \"{}\"\r\nexit /b 0\r\n",
+                step2.display(),
+                step1.display(),
+                step2.display(),
+                step1.display(),
             ),
         )
         .unwrap();
-        format!("powershell -NoProfile -File \"{}\"", ps.display())
+        format!("call \"{}\"", script.display())
     };
 
     let invariants = format!(
@@ -708,7 +712,12 @@ fn probes_flaky_flag_detects_intermittent_test_failure() {
         .findings
         .iter()
         .find(|f| f.rule_id == "probe-flaky-test")
-        .expect("expected probe-flaky-test finding");
+        .unwrap_or_else(|| {
+            panic!(
+                "expected probe-flaky-test finding, got: {:?}",
+                report.findings
+            )
+        });
     assert_eq!(flaky.severity, Severity::High);
     assert!(flaky.message.contains("2/3"));
 }
