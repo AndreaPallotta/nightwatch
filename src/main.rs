@@ -5,12 +5,13 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use nightwatch::analyzer::{is_finding_suppressed, run_scan, run_scan_since, ScanReport};
 use nightwatch::briefing::{build_briefing, build_briefing_with_deep, render_markdown, Briefing};
+use nightwatch::codemap::{build_handoff, generate_repo_map, shrink_path};
 use nightwatch::commit_guard::{check_commit_message, install_git_hooks};
 use nightwatch::config::{InvariantsConfig, INVARIANTS_REL_PATH};
 use nightwatch::git::GitRepo;
 use nightwatch::mcp::serve_stdio_lazy;
 use nightwatch::model::{DisputeEntry, Finding, NightwatchError};
-use nightwatch::probes::{run_probes, ProbeReport};
+use nightwatch::probes::{run_probes, run_probes_with_options, ProbeReport};
 use nightwatch::resolve::{apply_resolutions_with_fix_out, ResolutionAction};
 use nightwatch::run_store::RunStore;
 use nightwatch::verifier::{run_layer2_audit, AuditReport, SliceVerdict};
@@ -90,6 +91,9 @@ enum Commands {
         /// Exit 1 on any probe finding including Medium surviving mutants.
         #[arg(long)]
         strict: bool,
+        /// Run baseline test command N times to detect flaky tests.
+        #[arg(long, default_value_t = 1)]
+        flaky: usize,
         /// Emit machine-readable JSON ProbeReport output.
         #[arg(long)]
         json: bool,
@@ -140,6 +144,31 @@ enum Commands {
         #[arg(long)]
         close: bool,
     },
+    /// Generate a compact Tree-sitter AST repository map of signatures and exports.
+    Map {
+        /// Optional subdirectory inside the repo to map.
+        path: Option<PathBuf>,
+        /// Maximum source files to include in the generated map.
+        #[arg(long, default_value_t = 200)]
+        max_files: usize,
+        /// Optional file path to write the map to (defaults to stdout).
+        #[arg(long)]
+        write: Option<PathBuf>,
+    },
+    /// Compress source files using Tree-sitter by eliding function/method bodies.
+    Shrink {
+        /// File or directory path to shrink.
+        path: PathBuf,
+    },
+    /// Generate a compact Markdown session handoff document for agent continuation.
+    Handoff {
+        /// Explicit next task or goal description.
+        #[arg(long)]
+        next: Option<String>,
+        /// Optional output path (defaults to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -188,6 +217,16 @@ fn run_cli() -> Result<ExitCode> {
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
         serve_stdio_lazy(target_path, stdin.lock(), stdout.lock())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Commands::Shrink { path } = cli.command {
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            target_path.join(path)
+        };
+        let report = shrink_path(&resolved)?;
+        print!("{}", report.output);
         return Ok(ExitCode::SUCCESS);
     }
     let repo = GitRepo::open(&target_path)?;
@@ -272,10 +311,12 @@ fn run_cli() -> Result<ExitCode> {
             no_mutation,
             fail_on_findings,
             strict,
+            flaky,
             json,
         } => {
             let store = RunStore::open(&repo)?;
-            let Some(report) = run_probes(&repo, &store, staged, no_mutation)? else {
+            let Some(report) = run_probes_with_options(&repo, &store, staged, no_mutation, flaky)?
+            else {
                 eprintln!(
                     "No probe `test_command` configured in `.nightwatch/invariants.toml` under `[probes]` at base_sha."
                 );
@@ -439,6 +480,38 @@ fn run_cli() -> Result<ExitCode> {
                 println!("Closed active run in {}", store.run_dir().display());
             }
 
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Map {
+            path,
+            max_files,
+            write,
+        } => {
+            let map = generate_repo_map(&repo, path.as_deref(), max_files)?;
+            if let Some(out_path) = write {
+                if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out_path, &map)?;
+                println!("Wrote AST repository map to {}", out_path.display());
+            } else {
+                print!("{map}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Shrink { .. } => unreachable!("handled prior to opening repository"),
+        Commands::Handoff { next, out } => {
+            let store = RunStore::open(&repo)?;
+            let markdown = build_handoff(&repo, &store, next.as_deref())?;
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out_path, &markdown)?;
+                println!("Wrote handoff summary to {}", out_path.display());
+            } else {
+                print!("{markdown}");
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
