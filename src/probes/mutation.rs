@@ -27,6 +27,7 @@ enum Tier1Lang {
     JavaScript,
     C,
     Cpp,
+    Python,
 }
 
 impl Tier1Lang {
@@ -42,6 +43,7 @@ impl Tier1Lang {
             "js" | "jsx" => Some(Self::JavaScript),
             "c" => Some(Self::C),
             "cpp" | "cc" | "cxx" | "h" | "hpp" => Some(Self::Cpp),
+            "py" => Some(Self::Python),
             _ => None,
         }
     }
@@ -54,6 +56,7 @@ impl Tier1Lang {
             Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Self::C => tree_sitter_c::LANGUAGE.into(),
             Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
         }
     }
 }
@@ -79,6 +82,8 @@ fn is_test_file_path(path: &str) -> bool {
         || name.ends_with("_test.cpp")
         || name.ends_with("_test.cc")
         || name.ends_with("_tests.cpp")
+        || name.ends_with("_test.py")
+        || (name.starts_with("test_") && name.ends_with(".py"))
 }
 
 fn build_exclude_matcher(globs: &[String]) -> GlobSet {
@@ -171,10 +176,15 @@ fn collect_tree_mutants(
 
         let slice = &source[node.start_byte()..node.end_byte()];
         let op_replacement = match node.parent() {
-            Some(parent) if parent.kind() == "binary_expression" => {
+            Some(parent)
+                if matches!(parent.kind(), "binary_expression" | "comparison_operator") =>
+            {
                 let is_op = parent
                     .child_by_field_name("operator")
                     .is_some_and(|op| op.id() == node.id())
+                    || parent
+                        .child_by_field_name("operators")
+                        .is_some_and(|op| op.id() == node.id())
                     || (!node.is_named() && node.child_count() == 0);
                 if is_op {
                     mutate_binary_operator(slice)
@@ -223,6 +233,8 @@ fn mutate_boolean(lit: &str) -> Option<(&'static str, &'static str)> {
     match lit {
         "true" => Some(("true", "false")),
         "false" => Some(("false", "true")),
+        "True" => Some(("True", "False")),
+        "False" => Some(("False", "True")),
         _ => None,
     }
 }

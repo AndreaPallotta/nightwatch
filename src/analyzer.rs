@@ -82,7 +82,7 @@ pub(crate) fn run_scan_with_ledger(
         staged_only,
     )?);
 
-    let registry = AdapterRegistry::default_v2();
+    let registry = AdapterRegistry::default_v3();
     let mut detected_defaults = Vec::new();
     let mut fingerprints = Vec::new();
     let mut exports = Vec::new();
@@ -776,6 +776,7 @@ fn is_test_source_path(file_path: &str) -> bool {
     }
     let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
     name.contains("_test.")
+        || name.starts_with("test_")
         || name.contains(".test.")
         || name.contains(".spec.")
         || name.contains("_spec.")
